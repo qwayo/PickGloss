@@ -230,6 +230,26 @@ test('同图重试复用 OCR、稳定 ID 和成功块，只重新请求失败块
   assert.equal(retry.options.showOriginal, true);
 });
 
+test('切换翻译模型后重新翻译不复用旧译文，换回原模型仍可复用', async () => {
+  let recognizeCalls = 0, requests = 0;
+  const options = { sourceLanguage: 'en', targetLanguage: 'zh-Hans', translationMode: 'standard', searchEnabled: false };
+  const recognize = async () => { recognizeCalls++; return { blocks: [{ text: 'Deck', x: 0, y: 0, width: 1, height: 1 }] }; };
+  const fetchImpl = async () => { requests++; return reply({ translations: [{ id: 0, translation: `译文${requests}` }] }); };
+  const first = await translateScreenshot({ imageData: IMAGE, configs, options, recognize, fetchImpl });
+  assert.equal(first.blocks[0].translation, '译文1');
+  assert.match(first.translationFingerprint, /^[a-f0-9]{64}$/u);
+
+  const changed = { ...configs, translation: { baseUrl: 'https://translate.invalid/v1', model: '专用翻译模型', apiKey: '虚构翻译密钥' } };
+  const second = await translateScreenshot({ imageData: IMAGE, configs: changed, options, previousResult: first, recognize, fetchImpl });
+  assert.equal(recognizeCalls, 2, '换模型后必须重新识别，不能复用旧块');
+  assert.equal(second.blocks[0].translation, '译文2');
+  assert.notEqual(second.translationFingerprint, first.translationFingerprint);
+
+  const back = await translateScreenshot({ imageData: IMAGE, configs, options, previousResult: second, recognize, fetchImpl });
+  assert.equal(recognizeCalls, 3, '换回原模型同样不能复用另一模型的译文');
+  assert.equal(back.blocks[0].translation, '译文3');
+});
+
 test('单块超出批次字符预算仍完整发送，不按文本切段', async () => {
   const text = `Open ${'setting '.repeat(500)}`;
   let sent;

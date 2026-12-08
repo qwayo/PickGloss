@@ -23,8 +23,11 @@ const sample = [
   '<img src="https://example.com/secret" onerror="window.markdownAttack=true">',
   '[危险链接](javascript:alert(1))',
   '[本地链接](file:///C:/Windows/notepad.exe)',
-  '![图片说明](https://example.com/image.png)',
+  '![图片说明](https://example.com/image.png)', '',
+  '**中文标点：**紧接正文的加粗。', '*中文标点：*紧接正文的斜体。',
 ].join('\n');
+const fencedSample = ['```markdown', '## 围栏包裹的回答', '', '**加粗内容**', '', '- 列表项一', '- 列表项二', '```'].join('\n');
+const codeSample = ['```js', 'const fenced = "## 仍是代码";', '```'].join('\n');
 let current, win, failCopy = false;
 const copies = [], opens = [], consoleErrors = [];
 ipcMain.handle('test:invoke', (_, action, payload) => {
@@ -73,15 +76,27 @@ app.whenReady().then(async () => {
           { id: '旧回答', role: 'assistant', content: sample, status: 'complete' },
           { id: '追问', role: 'user', content: '**用户原始问题**', status: 'complete' },
           { id: '新回答', role: 'assistant', content: '### 后续回答\n\n- **流式片段**', status: 'streaming' },
+          { id: '围栏回答', role: 'assistant', content: fencedSample, status: 'complete' },
+          { id: '代码回答', role: 'assistant', content: codeSample, status: 'complete' },
         ] }])) } };
       await win.loadFile(path.join(sourceRoot, 'src/renderer/index.html'));
       let ready = false;
       for (let i = 0; i < 100 && !ready; i++) { ready = await win.webContents.executeJavaScript(`Boolean(document.querySelector('.markdown-body h2'))`); if (!ready) await delay(10); }
       assert.ok(ready, '标题必须实际渲染为 Markdown');
-      const result = await win.webContents.executeJavaScript(`(() => { const body=document.querySelector('.markdown-body'); return {heading:body.querySelector('h2')?.textContent,strong:body.querySelector('strong')?.textContent,table:body.querySelectorAll('table td').length,list:body.querySelectorAll('ul ul li').length,quote:Boolean(body.querySelector('blockquote')),code:body.querySelector('pre code')?.textContent,unsafe:body.querySelectorAll('script,img,iframe,object,[onclick],[onerror]').length,unsafeLinks:[...body.querySelectorAll('a')].filter(a=>!/^https?:/.test(a.href)).length,user:document.querySelector('.message.user .message-content').textContent,buttons:document.querySelectorAll('[data-copy-answer]').length,attack:Boolean(window.markdownAttack),overflow:document.documentElement.scrollWidth>innerWidth}; })()`);
+      const result = await win.webContents.executeJavaScript(`(() => { const body=document.querySelector('.markdown-body'); return {heading:body.querySelector('h2')?.textContent,strong:body.querySelector('strong')?.textContent,cjkStrong:[...body.querySelectorAll('strong')].some(n=>n.textContent==='中文标点：'),cjkEm:[...body.querySelectorAll('em')].some(n=>n.textContent==='中文标点：'),labels:document.querySelectorAll('.message-label').length,table:body.querySelectorAll('table td').length,list:body.querySelectorAll('ul ul li').length,quote:Boolean(body.querySelector('blockquote')),code:body.querySelector('pre code')?.textContent,unsafe:body.querySelectorAll('script,img,iframe,object,[onclick],[onerror]').length,unsafeLinks:[...body.querySelectorAll('a')].filter(a=>!/^https?:/.test(a.href)).length,user:document.querySelector('.message.user .message-content').textContent,buttons:document.querySelectorAll('[data-copy-answer]').length,attack:Boolean(window.markdownAttack),overflow:document.documentElement.scrollWidth>innerWidth}; })()`);
       assert.equal(result.heading, 'retain 的用法'); assert.equal(result.strong, '保留'); assert.equal(result.table, 2); assert.equal(result.list, 1); assert.ok(result.quote);
+      assert.equal(result.cjkStrong, true, '中文标点紧邻结束符的加粗必须生效');
+      assert.equal(result.cjkEm, true, '中文标点紧邻结束符的斜体必须生效');
+      assert.equal(result.labels, 0, '追问消息不显示文字标签');
       assert.match(result.code, /<img src=x onerror=alert\(1\)>/); assert.equal(result.unsafe, 0); assert.equal(result.unsafeLinks, 0); assert.equal(result.attack, false);
-      assert.equal(result.user, '**用户原始问题**'); assert.equal(result.buttons, 2); assert.equal(result.overflow, false);
+      assert.equal(result.user, '**用户原始问题**'); assert.equal(result.buttons, 3); assert.equal(result.overflow, false);
+      assert.equal(await win.webContents.executeJavaScript(`typeof window.pickglossMarkdown`), 'object', 'Markdown 渲染器必须可用');
+      const wrapped = await win.webContents.executeJavaScript(`(() => { const body=document.querySelector('[data-message="围栏回答"] .markdown-body'); return { heading:body.querySelector('h2')?.textContent || '', strong:body.querySelector('strong')?.textContent || '', items:body.querySelectorAll('li').length, raw:[...body.querySelectorAll('pre')].some(pre=>pre.textContent.includes('## 围栏包裹')) }; })()`);
+      assert.equal(wrapped.heading, '围栏包裹的回答', '整段 markdown 围栏必须按 Markdown 渲染');
+      assert.equal(wrapped.strong, '加粗内容'); assert.equal(wrapped.items, 2); assert.equal(wrapped.raw, false);
+      const code = await win.webContents.executeJavaScript(`(() => { const body=document.querySelector('[data-message="代码回答"] .markdown-body'); return { pre:body.querySelector('pre code')?.textContent || '', heading:body.querySelectorAll('h1,h2,h3').length }; })()`);
+      assert.match(code.pre, /const fenced = "## 仍是代码";/, '标注语言的代码围栏保持代码块');
+      assert.equal(code.heading, 0);
       const before = copies.length;
       await clickCopy(async () => { current.session.threads[mode].messages[2].content += '\n- 第二个片段'; current.session.updatedAt = '2026-10-16T00:00:01.000Z'; await push(); });
       assert.equal(copies.length, before + 1, '流式更新期间单击复制不能丢失');

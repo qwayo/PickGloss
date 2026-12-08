@@ -20,7 +20,7 @@ const { uuid } = require('./core/validation.cjs');
 const { APP_ID, readDistribution } = require('./core/distribution.cjs');
 const { createUpdateCheck } = require('./core/update-check.cjs');
 const { applyLoginSetting, readLoginItem, sameLoginPath } = require('./windows/startup.cjs');
-const { translationOptions, translationUsesSearch, translateScreenshot, ocrModelFingerprint, TRANSLATION_LANGUAGES } = require('./core/translation.cjs');
+const { translationOptions, translationUsesSearch, translateScreenshot, ocrModelFingerprint, translationModelFingerprint, TRANSLATION_LANGUAGES } = require('./core/translation.cjs');
 const { testOcrModel } = require('./core/translation-ocr.cjs');
 const { recognizeWindows } = require('./windows/ocr.cjs');
 const { createDesktop } = require('./windows/desktop.cjs');
@@ -206,10 +206,16 @@ function startScreenshotTranslation(imageData, placement, input, recognitionMode
   if (previousResult && ['sourceLanguage', 'targetLanguage', 'translationMode', 'searchEnabled', 'searchScope'].some(key => previousResult.options?.[key] !== options[key])) previousResult = null;
   const ocrFingerprint = recognitionMode === 'auto' ? ocrModelFingerprint(settings.ocr) : '';
   if (previousResult && (previousResult.ocrFingerprint || '') !== ocrFingerprint) previousResult = null;
+  // 切换翻译模型后重新翻译必须重新请求，不能复用上一次的译文。
+  const translationSelection = resolveProvider(settings, recognitionMode === 'vision' ? 'vision' : 'translation');
+  const visionSelection = resolveProvider(settings, 'vision');
+  const textReady = Boolean(translationSelection?.config?.baseUrl?.trim() && translationSelection?.config?.model?.trim());
+  const translationFingerprint = translationModelFingerprint(recognitionMode === 'vision' || !textReady ? visionSelection.config : translationSelection.config);
+  if (previousResult && (previousResult.translationFingerprint || '') !== translationFingerprint) previousResult = null;
   const resetPosition = translation?.placement !== placement;
   const controlsPinned = !resetPosition && translation?.controlsPinned === true;
   translationJob?.abort.abort();
-  const cached = previousResult ? Object.fromEntries(['blocks', 'width', 'height', 'imageFingerprint', 'pendingIds', 'failedCount', 'overlayAvailable', 'thinking', 'search', 'recognizedLanguage'].map(key => [key, previousResult[key]])) : {};
+  const cached = previousResult ? Object.fromEntries(['blocks', 'width', 'height', 'imageFingerprint', 'translationFingerprint', 'pendingIds', 'failedCount', 'overlayAvailable', 'thinking', 'search', 'recognizedLanguage'].map(key => [key, previousResult[key]])) : {};
   const item = translation = { ...cached, id: randomUUID(), imageData, placement, options, controlsPinned, status: previousResult ? 'translating' : 'recognizing', method: previousResult?.method || (recognitionMode === 'vision' ? 'vision' : ocrFingerprint ? 'model-ocr' : 'windows-ocr'), fallbackReason: recognitionMode === 'vision' ? 'manual' : '', blocks: cached.blocks || [], error: '', warning: '' };
   if (placement.sourceBinding && (!placement.source || placement.sourceInvalid)) {
     item.sourceInvalid = true;
@@ -525,7 +531,8 @@ async function handle(action,payload={}) {
     case 'open-shortcuts': if(view!=='settings')settingsReturn=view;settingsSection='shortcuts';view='settings';desktop.openPanel();break;
     case 'check-update':
       if (!updateCheck) throw new Error('当前运行模式不提供更新检查。');
-      return updateCheck.check();
+      // 手动检查穿透退避，避免限流或代理拦截后按钮长期无响应。
+      return updateCheck.check({ force: true });
     case 'open-update-release': {
       const release = updateCheck?.snapshot().available;
       if (!release) throw new Error('未发现当前发行版可下载的新版。');
@@ -815,11 +822,15 @@ async function start() {
     // 存储队列按最新磁盘设置合并，窗口移动不能覆盖随后保存的服务或外观设置。
     settings=await store.saveSettings({prefs:{windowGeometry:geometry}});
   },onSelection:acceptCapturedSelection,onSelectionContext:applySelectionContext,onContextSelection:applyContextSelection});
-  if (distribution && !verificationDirectory && !smoke) {
-    updateCheck = createUpdateCheck({ kind: distribution.kind, version: app.getVersion(),
+  // 开发模式没有发行版标记，仍提供手动检查；只比较版本号，不要求发行资产。
+  const updateKind = distribution?.kind ?? (app.isPackaged === false ? 'dev' : null);
+  if (updateKind && !verificationDirectory && !smoke) {
+    updateCheck = createUpdateCheck({ kind: updateKind, version: app.getVersion(),
       fetchImpl: (...args) => net.fetch(...args), onChange: scheduleEmit });
     updateCheck.setAutomatic(settings.prefs.updateCheckEnabled);
-    if (settings.prefs.launchAtLogin) void syncLoginItem().then(scheduleEmit, () => {});
+  }
+  if (distribution && !verificationDirectory && !smoke && settings.prefs.launchAtLogin) {
+    void syncLoginItem().then(scheduleEmit, () => {});
   }
   ipcMain.handle('pickgloss:action',async(event,action,payload)=>{
     if(!desktop.authorize(event,action)){

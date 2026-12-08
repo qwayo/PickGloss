@@ -5,7 +5,6 @@ const { compareStableVersions, distributionFileName, isStableVersion } = require
 const LATEST_RELEASE_API = 'https://api.github.com/repos/qwayo/PickGloss/releases/latest';
 const RELEASE_PAGE = 'https://github.com/qwayo/PickGloss/releases/tag/';
 const STARTUP_DELAY = 20_000;
-const POLL_INTERVAL = 6 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT = 12_000;
 const MIN_CHECK_INTERVAL = 15_000;
 
@@ -17,6 +16,8 @@ function readRelease(release, kind, currentVersion) {
     throw new Error('发布信息格式有误。');
   }
   if (compareStableVersions(version, currentVersion) <= 0) return { phase: 'current', available: null };
+  // 开发模式没有对应发行资产，只比较版本号。
+  if (kind === 'dev') return { phase: 'available', available: { version, url: `${RELEASE_PAGE}${tag}` } };
   const name = distributionFileName(kind, version);
   if (!release.assets.some(asset => asset?.name === name && asset.state === 'uploaded')) {
     return { phase: 'unavailable', available: null };
@@ -36,7 +37,7 @@ function retryDelay(response) {
 }
 
 function createUpdateCheck({ kind, version, fetchImpl, onChange }) {
-  distributionFileName(kind, version);
+  if (kind !== 'dev') distributionFileName(kind, version);
   let state = { kind, version, phase: 'idle', available: null, error: '' };
   let automatic = false, closed = false, timer, pending, controller;
   let cached = null, etag = null, failures = 0, notBefore = 0;
@@ -62,7 +63,13 @@ function createUpdateCheck({ kind, version, fetchImpl, onChange }) {
     const response = await fetchImpl(LATEST_RELEASE_API, { headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store' });
     if (response.status === 304 && cached) return cached;
     if (response.status === 403 || response.status === 429) {
-      const error = new Error('GitHub 暂时限制检查频率。');
+      // 只有带限流证据时才提示"限制频率"；其余 403 更可能是代理或网络策略拦截。
+      const rateLimited = response.status === 429
+        || response.headers.get('x-ratelimit-remaining') === '0'
+        || Boolean(response.headers.get('retry-after'));
+      const error = new Error(rateLimited ? 'GitHub 暂时限制检查频率。' : '更新检查请求被拒绝。');
+      error.status = response.status;
+      error.rateLimited = rateLimited;
       error.retryAfter = retryDelay(response);
       throw error;
     }
@@ -73,11 +80,11 @@ function createUpdateCheck({ kind, version, fetchImpl, onChange }) {
     return outcome;
   }
 
-  function check() {
+  function check({ force = false } = {}) {
     if (pending) return pending;
     if (closed) return Promise.resolve(state);
     const wait = notBefore - Date.now();
-    if (wait > 0) {
+    if (!force && wait > 0) {
       if (!timer) schedule(wait);
       return Promise.resolve(state);
     }
@@ -85,7 +92,6 @@ function createUpdateCheck({ kind, version, fetchImpl, onChange }) {
     timer = null;
     controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]);
-    let next = POLL_INTERVAL;
     pending = fetchRelease(signal).then(outcome => {
       if (closed) return state;
       failures = 0;
@@ -95,11 +101,12 @@ function createUpdateCheck({ kind, version, fetchImpl, onChange }) {
       if (closed) return state;
       const backoff = Math.min(60_000 * 2 ** failures, 60 * 60 * 1000);
       failures++;
-      next = Math.min(Math.max(backoff, error?.retryAfter || 0), 24 * 60 * 60 * 1000);
-      notBefore = Date.now() + next;
-      return update({ phase: 'error', error: error?.retryAfter !== undefined
-        ? 'GitHub 暂时限制检查频率，请稍后再试。' : '暂时无法检查更新，请稍后再试。' });
-    }).finally(() => { pending = null; controller = null; schedule(Math.max(next, notBefore - Date.now())); });
+      notBefore = Date.now() + Math.min(Math.max(backoff, error?.retryAfter || 0), 24 * 60 * 60 * 1000);
+      return update({ phase: 'error', error: error?.rateLimited
+        ? 'GitHub 暂时限制检查频率，请稍后再试。'
+        : error?.status === 403 ? '更新检查被拒绝（HTTP 403），可能被网络代理拦截。'
+          : '暂时无法检查更新，请稍后再试。' });
+    }).finally(() => { pending = null; controller = null; });
     update({ phase: 'checking', error: '' });
     return pending;
   }
@@ -110,7 +117,10 @@ function createUpdateCheck({ kind, version, fetchImpl, onChange }) {
     setAutomatic(enabled) {
       if (closed || automatic === enabled) return;
       automatic = enabled;
-      if (!pending) schedule(Math.max(STARTUP_DELAY, notBefore - Date.now()));
+      clearTimeout(timer);
+      timer = null;
+      // 每次启动只自动检查一次；手动检查始终可用。
+      if (enabled && !pending) schedule(STARTUP_DELAY);
     },
     dispose() { closed = true; clearTimeout(timer); controller?.abort(); },
   };

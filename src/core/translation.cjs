@@ -399,12 +399,19 @@ function ocrModelFingerprint(config) {
   return createHash('sha256').update(JSON.stringify([config.profileId, config.baseUrl, config.model])).digest('hex');
 }
 
-function previousResultBlocks(previousResult, { bytes, width, height, options, recognitionMode, ocrFingerprint }) {
+// 译文缓存绑定实际使用的翻译配置；切换模型后重新翻译不能复用旧译文。
+function translationModelFingerprint(config) {
+  if (!config?.model?.trim()) return '';
+  return createHash('sha256').update(JSON.stringify([config.profileId || '', config.providerId || '', config.baseUrl || '', config.model])).digest('hex');
+}
+
+function previousResultBlocks(previousResult, { bytes, width, height, options, recognitionMode, ocrFingerprint, translationFingerprint }) {
   if (!previousResult || (recognitionMode === 'vision' && (previousResult.method !== 'vision' || previousResult.fallbackReason !== 'manual'))
     || previousResult.imageFingerprint !== imageFingerprint(bytes)
     || previousResult.width !== width || previousResult.height !== height
     || !['windows-ocr', 'model-ocr', 'vision'].includes(previousResult.method)
     || (previousResult.ocrFingerprint || '') !== ocrFingerprint
+    || (previousResult.translationFingerprint || '') !== translationFingerprint
     || !Array.isArray(previousResult.blocks) || !previousResult.blocks.length) return null;
   const expectedOptions = reusableOptions(options), actualOptions = previousResult.options;
   if (!actualOptions || Object.keys(expectedOptions).some(key => actualOptions[key] !== expectedOptions[key])) return null;
@@ -453,12 +460,12 @@ function translationCounts(blocks) {
 }
 
 function translationResult({ blocks, width, height, method, fallbackReason, recognizedLanguage = '', rotationAdjusted = false,
-  warning = '', thinking, search, options, bytes, overlayAvailable = true }) {
+  warning = '', thinking, search, options, bytes, overlayAvailable = true, translationFingerprint = '' }) {
   const { pendingIds, failedCount } = translationCounts(blocks);
   return { width, height, method, fallbackReason, recognizedLanguage, overlayAvailable,
     rotationAdjusted, warning, thinking,
     search: { ...search, sources: [...(search.sources || [])] }, options: { ...options },
-    imageFingerprint: imageFingerprint(bytes), blocks, pendingIds, failedCount };
+    imageFingerprint: imageFingerprint(bytes), translationFingerprint, blocks, pendingIds, failedCount };
 }
 
 async function translateScreenshot({ imageData, options: input, configs, recognize, signal, fetchImpl, onStage = () => {}, recognitionMode = 'auto', previousResult }) {
@@ -467,10 +474,6 @@ async function translateScreenshot({ imageData, options: input, configs, recogni
   const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
   const ocrFingerprint = recognitionMode === 'auto' ? ocrModelFingerprint(configs?.ocr) : '';
   const ocrMethod = ocrFingerprint ? 'model-ocr' : 'windows-ocr';
-  const cachedBlocks = previousResultBlocks(previousResult, { bytes, width, height, options, recognitionMode, ocrFingerprint });
-  ensureNotAborted(signal);
-  const deepMode = options.translationMode === 'deep';
-  const searchRequested = translationUsesSearch(options);
   const textSelection = recognitionMode === 'auto' ? resolveProvider(configs, 'translation') : null;
   const textConfig = textSelection?.config;
   // 独立模型既然已选就必须完整有效，不隐式借用文字服务或绕过本地识别。
@@ -479,6 +482,11 @@ async function translateScreenshot({ imageData, options: input, configs, recogni
   const visionConfig = visionSelection.config;
   const textReady = hasProviderConfig(textConfig);
   const visionReady = hasProviderConfig(visionConfig);
+  const translationFingerprint = translationModelFingerprint(recognitionMode === 'vision' || !textReady ? visionConfig : textConfig);
+  const cachedBlocks = previousResultBlocks(previousResult, { bytes, width, height, options, recognitionMode, ocrFingerprint, translationFingerprint });
+  ensureNotAborted(signal);
+  const deepMode = options.translationMode === 'deep';
+  const searchRequested = translationUsesSearch(options);
   if (ocrFingerprint) {
     if (!textReady) throw failure('INVALID_CONFIG', '使用自定义 OCR 时，请先在 AI 服务中配置文字模型或翻译模型。');
     normalizeConfig(configs.ocr);
@@ -610,7 +618,7 @@ async function translateScreenshot({ imageData, options: input, configs, recogni
     const rotationAdjusted = cachedBlocks ? Boolean(previousResult.rotationAdjusted) : Math.abs(Number(recognition.angle) || 0) >= 1;
     return { ...translationResult({ blocks: translated, width, height, method, fallbackReason, recognizedLanguage: recognition.language || '',
       overlayAvailable, rotationAdjusted, warning: method === 'vision' ? fallbackWarning(fallbackReason, noTextService) : '',
-      thinking: finalThinking, search: searchState, options, bytes }), ocrFingerprint };
+      thinking: finalThinking, search: searchState, options, bytes, translationFingerprint }), ocrFingerprint };
   }
 
   if (!finalConfig?.baseUrl || !finalConfig?.model) throw failure('INVALID_CONFIG', '请在 AI 服务中配置文字翻译模型，或支持图片的识图模型。');
@@ -669,7 +677,7 @@ async function translateScreenshot({ imageData, options: input, configs, recogni
   }
   return translationResult({ blocks: translated, width, height, method, fallbackReason, overlayAvailable: translated[0]?.text ? true : false,
     rotationAdjusted: false, warning: method === 'vision' ? fallbackWarning(fallbackReason, noTextService) : '',
-    thinking: finalThinking, search: searchState, options, bytes });
+    thinking: finalThinking, search: searchState, options, bytes, translationFingerprint });
 }
 
-module.exports = { TRANSLATION_LANGUAGES, translationOptions, translationUsesSearch, translateScreenshot, ocrBlocks, ocrModelFingerprint };
+module.exports = { TRANSLATION_LANGUAGES, translationOptions, translationUsesSearch, translateScreenshot, ocrBlocks, ocrModelFingerprint, translationModelFingerprint };

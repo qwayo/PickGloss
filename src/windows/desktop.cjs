@@ -29,6 +29,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
   const windows = new Map();
   let translationBinding = null;
   let translationControlsPinned = false;
+  let translationBlurTimer = null;
   let orbController = null;
   let panelResize = null;
   let orbPreferences = { quietFadeEnabled: true, edgeCollapseEnabled: true };
@@ -595,6 +596,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
   function nativeMenu() {
     const captureShortcut = lastState?.settings?.prefs?.shortcuts?.capture;
     const update = lastState?.updateCheck?.available;
+    const checkingUpdate = lastState?.updateCheck?.phase === 'checking';
     const menu = Menu.buildFromTemplate([
       { label: '粘贴文字', click: () => onAction('navigate', {view:'paste'}) },
       { label: `截图框选${typeof captureShortcut === 'string' && captureShortcut ? `    ${captureShortcut}` : ''}`, click: () => onAction('start-capture') },
@@ -603,6 +605,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
       { label: 'AI 服务设置', click: () => onAction('open-settings') },
       { label: '外观与主题', click: () => onAction('open-appearance') },
       { label: '快捷键设置', click: () => onAction('open-shortcuts') },
+      ...(lastState?.updateCheck ? [{ label: checkingUpdate ? '正在检查更新…' : '检查更新', enabled: !checkingUpdate, click: () => onAction('check-update') }] : []),
       ...(update ? [{ label: `查看新版 v${update.version}`, click: () => onAction('open-update-release') }] : []),
       { type: 'separator' },
       { label: showOrb ? '隐藏悬浮球' : '显示悬浮球', click: () => onAction('show-orb', {visible:!showOrb}) },
@@ -908,6 +911,23 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
     if (!win || win.isDestroyed()) {
       win = windowFor('translation', { ...layout.controlBounds, alwaysOnTop: translationControlsPinned, transparent: true, backgroundColor: '#00000000', thickFrame: false, resizable: false, roundedCorners: false, hasShadow: false, webPreferences: { backgroundThrottling: false } });
       win.on('close', event => { if (!closing) { event.preventDefault(); hideTranslation(); if (lastState?.translation) onAction('close-translation', { id: lastState.translation.id }); } });
+      // 未置顶的工具条是临时入口：点击窗口外部即结束本次翻译，与叉号一致，避免隐藏后又被来源恢复拉回。
+      // 稍等来源判定落定：切到其他应用时保留跟随恢复，仍在同一来源内点击才结束。
+      win.on('blur', () => {
+        if (closing || capture || translationControlsPinned || !translationBinding || translationBinding.state !== 'active') return;
+        clearTimeout(translationBlurTimer);
+        translationBlurTimer = setTimeout(() => {
+          translationBlurTimer = null;
+          if (closing || capture || translationControlsPinned || !translationBinding || translationBinding.state !== 'active') return;
+          if (win.isDestroyed() || win.isFocused() || !win.isVisible()) return;
+          // 光标仍在窗口内时，失焦来自语言下拉等窗口内控件，不结束翻译。
+          const point = screen.getCursorScreenPoint(), bounds = win.getBounds();
+          if (point.x >= bounds.x && point.x < bounds.x + bounds.width && point.y >= bounds.y && point.y < bounds.y + bounds.height) return;
+          hideTranslation();
+          if (lastState?.translation) void Promise.resolve(onAction('close-translation', { id: lastState.translation.id })).catch(() => {});
+        }, 150);
+      });
+      win.on('focus', () => { clearTimeout(translationBlurTimer); translationBlurTimer = null; });
     } else {
       const bounds = resetPosition || translationPlacement !== placement ? layout.controlBounds : fitWindow({ ...win.getBounds(), width: layout.controlBounds.width, height: layout.controlBounds.height }, screen.getDisplayMatching(win.getBounds()).workArea);
       setWindowBounds(win, bounds);
@@ -1000,6 +1020,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
 
   function hideTranslation() {
     translationControlsPinned = false;
+    clearTimeout(translationBlurTimer); translationBlurTimer = null;
     translationBinding = null; sourceWatcher?.clear();
     translationPlacement = null;
     windows.get('translation')?.setAlwaysOnTop(false); windows.get('translation')?.hide(); windows.get('translation-overlay')?.hide();
@@ -1105,7 +1126,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
       });
     },
     async smoke() {const win=panel();await new Promise(resolve=>{if(win.webContents.isLoading())win.webContents.once('did-finish-load',resolve);else resolve();});return {windows:windows.size,displayCount:screen.getAllDisplays().length,rendererLoaded:!win.webContents.isLoading(),selectionWorker:!!worker};},
-    dispose() {closing=true;selectionGeneration++;capture=null;contextSelectionTarget=null;clearTimeout(contextPromptTimer);clearTimeout(contextSelectionTimeout);sourceWatcher?.dispose();if(captureReader)releaseCaptureReader(captureReader);clearInterval(heartbeatTimer);clearTimeout(geometryTimer);clearTimeout(menuHideTimer);clearTimeout(captureReadyTimer);stopAnimation();nativeTheme?.removeListener('updated',refreshAppearance);screen.removeListener?.('display-removed',recoverVisibleWindows);screen.removeListener?.('display-metrics-changed',recoverVisibleWindows);worker?.postMessage({type:'stop'});worker?.kill();tray?.destroy();ipcMain.removeListener('pickgloss:layout-ready',layoutReady);ipcMain.removeListener('pickgloss:layout-frame',layoutFrame);for(const win of windows.values())win.destroy();}
+    dispose() {closing=true;selectionGeneration++;capture=null;contextSelectionTarget=null;clearTimeout(translationBlurTimer);clearTimeout(contextPromptTimer);clearTimeout(contextSelectionTimeout);sourceWatcher?.dispose();if(captureReader)releaseCaptureReader(captureReader);clearInterval(heartbeatTimer);clearTimeout(geometryTimer);clearTimeout(menuHideTimer);clearTimeout(captureReadyTimer);stopAnimation();nativeTheme?.removeListener('updated',refreshAppearance);screen.removeListener?.('display-removed',recoverVisibleWindows);screen.removeListener?.('display-metrics-changed',recoverVisibleWindows);worker?.postMessage({type:'stop'});worker?.kill();tray?.destroy();ipcMain.removeListener('pickgloss:layout-ready',layoutReady);ipcMain.removeListener('pickgloss:layout-frame',layoutFrame);for(const win of windows.values())win.destroy();}
   };
 }
 module.exports={createDesktop};

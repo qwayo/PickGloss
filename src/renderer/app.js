@@ -976,10 +976,18 @@ function notice(title, description, actions = [], error = false) {
 }
 
 function renderAnswer(container, content) {
-  if (window.pickglossMarkdown) window.pickglossMarkdown.render(container, content, url => {
-    void call('open-link', { url }, { render: false }).then(result => { if (!result.ok) render(); });
-  });
-  else container.textContent = content;
+  if (window.pickglossMarkdown) {
+    try {
+      window.pickglossMarkdown.render(container, content, url => {
+        void call('open-link', { url }, { render: false }).then(result => { if (!result.ok) render(); });
+      });
+      return;
+    } catch (error) {
+      // 渲染失败时退回纯文本，保证回答可见且界面更新不中断。
+      console.error('Markdown 渲染失败，已退回纯文本。', error);
+    }
+  }
+  container.textContent = content;
 }
 
 function syncCopyButton(node) {
@@ -1177,7 +1185,6 @@ function explainView(body) {
     if (!user && message.content) renderAnswer(content, message.content);
     else content.textContent = message.content || '';
     conversation.append(el('article', { class: `message ${user ? 'user' : 'assistant'}`, 'data-message': message.id || '' },
-      user ? el('div', { class: 'message-label' }, '追问') : null,
       content,
       !user ? searchStatusView(message, message === latestAnswer && messages.at(-1) === message) : null,
       !user ? searchSourcesView(message) : null,
@@ -1932,15 +1939,16 @@ function generalSettingsView(body) {
   toggle(system, 'pinSound', '置顶提示音', '', prefs.pinSound !== false);
   const update = state.updateCheck;
   if (update) {
-    toggle(system, 'updateCheckEnabled', '自动检查更新', '启动后检查，运行期间每 6 小时再查', prefs.updateCheckEnabled !== false);
+    toggle(system, 'updateCheckEnabled', '自动检查更新', '每次启动后自动检查一次，也可随时手动检查', prefs.updateCheckEnabled !== false);
     const statusText = {
       idle: '等待检查更新。', checking: '正在检查更新…', current: '当前已是最新版本。',
       available: `发现新版 v${update.available?.version}。`, unavailable: '暂无适用于当前发行版的新版。', error: update.error,
     }[update.phase];
+    const kindLabel = { setup: '安装版', portable: '便携版', dev: '开发版' }[update.kind] || '当前版本';
     system.append(el('div', { class: 'setting-item' },
       el('div', { class: 'window-settings-row' },
         el('div', { class: 'setting-copy' },
-          el('span', { class: 'setting-title' }, `${update.kind === 'setup' ? '安装版' : '便携版'} v${update.version}`),
+          el('span', { class: 'setting-title' }, `${kindLabel} v${update.version}`),
           el('span', { class: 'setting-description', role: 'status' }, statusText)),
         button('检查更新', () => call('check-update', {}, { scope: 'update-check' }), { busy: 'check-update', disabled: update.phase === 'checking' })),
       update.available ? button(`查看新版 v${update.available.version}`, () => call('open-update-release', {}, { scope: 'update-check' })) : null,
