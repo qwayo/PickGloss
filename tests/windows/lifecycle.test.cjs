@@ -670,7 +670,7 @@ test('原生主题跟随系统，托盘使用系统任务栏明暗并提供外�
 
 test('托盘菜单显示当前截图快捷键并提供常规设置入口', () => {
   const { desktop, trays, menus, actions } = desktopHarness();
-  desktop.broadcast({ settings: { prefs: { shortcuts: { capture: 'Ctrl+Shift+S' } } } });
+  desktop.broadcast({ settings: { prefs: { shortcuts: { capture: 'Ctrl+Shift+S' } } }, updateCheck: { phase: 'idle' } });
   desktop.initTray(); trays[0].emit('click');
   const screenshotItem = menus[0].find(item => item.label.startsWith('截图框选'));
   assert.equal(screenshotItem.label, '截图框选    Ctrl+Shift+S');
@@ -678,13 +678,22 @@ test('托盘菜单显示当前截图快捷键并提供常规设置入口', () =>
   menus[0].find(item => item.label === '常规设置').click();
   assert.equal(actions.at(-1)[0], 'open-settings'); assert.equal(actions.at(-1)[1].section, 'general');
 
-  desktop.broadcast({ settings: { prefs: { shortcuts: { capture: 'F8' } } } });
+  desktop.broadcast({ settings: { prefs: { shortcuts: { capture: 'F8' } } }, updateCheck: { phase: 'idle' } });
   trays[0].emit('right-click');
   assert.equal(menus[1].find(item => item.label.startsWith('截图框选')).label, '截图框选    F8');
 
-  desktop.broadcast({ settings: { prefs: { shortcuts: { capture: '' } } } });
+  desktop.broadcast({ settings: { prefs: { shortcuts: { capture: '' } } }, updateCheck: { phase: 'idle' } });
   trays[0].emit('click');
   assert.equal(menus[2].find(item => item.label.startsWith('截图框选')).label, '截图框选');
+
+  const checkUpdate = menus.at(-1).find(item => item.label === '检查更新');
+  assert.ok(checkUpdate, '托盘菜单应提供检查更新入口');
+  checkUpdate.click(); assert.deepEqual(actions.at(-1), ['check-update']);
+  desktop.broadcast({ updateCheck: { phase: 'checking' } });
+  trays[0].emit('click');
+  const checking = menus.at(-1).find(item => item.label === '正在检查更新…');
+  assert.ok(checking, '检查进行中托盘显示当前状态');
+  assert.equal(checking.enabled, false, '检查进行中不能重复触发');
 });
 
 test('置顶与无描边均不创建独立光晕窗，窗口显示和尺寸始终归主窗', () => {
@@ -983,6 +992,49 @@ test('覆盖译文离开截图来源后隐藏，返回时恢复且后台结果�
   desktop.hideTranslation();
   notify?.({ binding: 7, state: 'active' });
   assert.equal(overlay.isVisible(), false, '关闭后迟到事件不得重显');
+});
+
+test('未置顶的翻译菜单点击外部后彻底收起', () => {
+  let notify;
+  const { desktop, made, actions, time, focusOutside } = desktopHarness({ sourceFactory: ({ onChange }) => {
+    notify = onChange; return { capture: async () => null, bind: () => 21, clear() {}, dispose() {} };
+  } });
+  const placement = { sourceBinding: true, source: { handle: '99', pid: 42, bounds: { x: 100, y: 100, width: 1000, height: 700 } },
+    region: { x: 240, y: 200, width: 200, height: 80 }, displayBounds: { x: 0, y: 0, width: 1440, height: 900 } };
+  desktop.showTranslation(placement, 'overlay');
+  const overlay = made.find(win => win.kind === 'translation-overlay'), controls = made.find(win => win.kind === 'translation');
+  notify({ binding: 21, state: 'active' });
+  desktop.broadcast({ translation: { id: '测试翻译' } });
+  controls.setBounds({ x: 900, y: 700, width: 320, height: 160 });
+  focusOutside();
+  time.advance(200);
+  assert.equal(controls.isVisible(), false, '点击工具条外部后彻底收起');
+  assert.equal(overlay.isVisible(), false, '覆盖层同时收起');
+  assert.ok(actions.some(([name]) => name === 'close-translation'), '收起需要通知主进程结束本次翻译');
+  notify({ binding: 21, state: 'active' });
+  assert.equal(controls.isVisible(), false, '结束后迟到的来源事件不能复活工具条');
+});
+
+test('未置顶的翻译菜单在切到其他应用后仍随来源恢复', () => {
+  let notify;
+  const { desktop, made, actions, time, focusOutside } = desktopHarness({ sourceFactory: ({ onChange }) => {
+    notify = onChange; return { capture: async () => null, bind: () => 22, clear() {}, dispose() {} };
+  } });
+  const placement = { sourceBinding: true, source: { handle: '99', pid: 42, bounds: { x: 100, y: 100, width: 1000, height: 700 } },
+    region: { x: 240, y: 200, width: 200, height: 80 }, displayBounds: { x: 0, y: 0, width: 1440, height: 900 } };
+  desktop.showTranslation(placement, 'overlay');
+  const overlay = made.find(win => win.kind === 'translation-overlay'), controls = made.find(win => win.kind === 'translation');
+  notify({ binding: 22, state: 'active' });
+  controls.setBounds({ x: 900, y: 700, width: 320, height: 160 });
+  focusOutside();
+  notify({ binding: 22, state: 'inactive' });
+  time.advance(200);
+  assert.equal(controls.isVisible(), false, '离开来源后工具条隐藏');
+  assert.ok(!actions.some(([name]) => name === 'close-translation'), '切到其他应用不结束本次翻译');
+  notify({ binding: 22, state: 'active' });
+  assert.equal(controls.isVisible(), true, '回到来源后恢复工具条');
+  assert.equal(overlay.isVisible(), true);
+  desktop.hideTranslation();
 });
 
 test('截图来源移动后停止旧位置覆盖，来源关闭后关闭本次翻译', () => {
