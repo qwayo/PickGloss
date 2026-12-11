@@ -153,6 +153,21 @@ test('悬浮球只获得最新会话入口权限，不接受任意会话、设�
   for (const action of ['open-session','save-settings','wide','set-draft']) assert.equal(desktop.authorize(event, action), false);
 });
 
+test('七个窗口的动作授权矩阵与动作目录改造前的快照逐格一致', () => {
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, '../fixtures/action-surface-matrix.json'), 'utf8'));
+  const { desktop, made } = desktopHarness();
+  desktop.openPanel(); desktop.setOrb(true); desktop.startSelection(true); desktop.menu(); desktop.prepareCapture();
+  const placement = { region: { x: 100, y: 100, width: 200, height: 100 }, displayBounds: { x: 0, y: 0, width: 1440, height: 900 } };
+  desktop.showTranslation(placement, 'overlay');
+  for (const surface of fixture.surfaces) {
+    const win = made.find(value => value.kind === surface);
+    assert.ok(win, `${surface} 窗口应已创建`);
+    const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+    const allowed = new Set(fixture.matrix[surface]);
+    for (const action of fixture.actions) assert.equal(desktop.authorize(event, action), allowed.has(action), `${surface} × ${action}`);
+  }
+});
+
 test('解包路径经规范化后，窗口使用同一个入口加载与授权', () => {
   const canonicalRendererPath = path.resolve('便携版 解包目录', 'renderer', 'index.html');
   const { desktop, made } = desktopHarness({ canonicalRendererPath });
