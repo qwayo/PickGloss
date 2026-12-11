@@ -1,18 +1,21 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
-const allowed = new Set(['bootstrap','new-text','set-context','select-context','set-note','set-mode','set-draft','start-explanation','send-question','stop','copy-answer','open-link','favorite','open-history','open-session','delete-session','open-settings','save-settings','test-provider','start-capture','capture-done','capture-cancel','close','pin','wide','show-orb','selection-open','menu','quit','navigate']);
-allowed.add('reset-window-size');
-allowed.add('reset-general-settings');
-allowed.add('open-latest-session');
-allowed.add('orb-activate');
-allowed.add('orb-hover');
-allowed.add('panel-resize');
-allowed.add('delete-sessions');
-allowed.add('fetch-models');
-for (const action of ['close-translation','retry-translation','set-translation-options','set-translation-preferences','copy-translation','preview-translation-original','translation-content-height','pin-translation-controls']) allowed.add(action);
-for (const action of ['set-web-search','retry-search','retry-without-search','test-search-provider','get-source-icon']) allowed.add(action);
-for (const action of ['check-update','open-update-release','use-current-startup']) allowed.add(action);
-for (const action of ['rename-session', 'search-history', 'refresh-history', 'orb-drag', 'open-appearance', 'toggle-selection', 'open-shortcuts', 'shortcut-command', 'shortcut-recording', 'menu-close', 'menu-ready', 'capture-ready']) allowed.add(action);
+// <pickgloss-actions>
+// 由 scripts/generate-preload-actions.cjs 根据 src/core/action-catalog.cjs 生成，请勿手工修改。
+const allowed = new Set([
+  'bootstrap', 'new-text', 'set-context', 'select-context', 'set-note', 'set-mode',
+  'set-draft', 'start-explanation', 'send-question', 'stop', 'copy-answer', 'open-link',
+  'favorite', 'open-history', 'open-session', 'delete-session', 'open-settings', 'save-settings',
+  'test-provider', 'start-capture', 'capture-done', 'capture-cancel', 'close', 'pin',
+  'wide', 'show-orb', 'selection-open', 'menu', 'quit', 'navigate',
+  'reset-window-size', 'reset-general-settings', 'open-latest-session', 'orb-activate', 'orb-hover', 'panel-resize',
+  'delete-sessions', 'fetch-models', 'close-translation', 'retry-translation', 'set-translation-options', 'set-translation-preferences',
+  'copy-translation', 'preview-translation-original', 'translation-content-height', 'pin-translation-controls', 'set-web-search', 'retry-search',
+  'retry-without-search', 'test-search-provider', 'get-source-icon', 'check-update', 'open-update-release', 'use-current-startup',
+  'rename-session', 'search-history', 'refresh-history', 'orb-drag', 'open-appearance', 'toggle-selection',
+  'open-shortcuts', 'shortcut-command', 'shortcut-recording', 'menu-close', 'menu-ready', 'capture-ready',
+]);
+// </pickgloss-actions>
 contextBridge.exposeInMainWorld('pickgloss', Object.freeze({
   onLayout(callback) {
     const listener = (_event, message) => callback(message,

@@ -7,6 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { app, ipcMain, globalShortcut, session: electronSession, safeStorage, shell, dialog, net, clipboard, nativeImage } = require('electron');
 const { createStore, generalSettingsDefaults } = require('./core/store.cjs');
+const { createActionRegistry } = require('./core/action-catalog.cjs');
 const { defaultWindowGeometry } = require('./core/appearance.cjs');
 const { historyEntry, queryHistory } = require('./core/history.cjs');
 const { buildMessages, streamCompletion, testProvider, resolveProvider } = require('./core/provider.cjs');
@@ -357,415 +358,420 @@ async function startRequest(target, question = '', options = {}) {
   })();
 }
 
-async function handle(action,payload={}) {
+// 高频、纯查询或由包装动作内部转发的动作不触发菜单关闭与状态广播，保持迁移前行为。
+const QUIET_ACTIONS = new Set([
+  'bootstrap', 'get-source-icon', 'menu-ready', 'menu-close', 'check-update', 'open-update-release',
+  'copy-answer', 'copy-translation', 'open-link', 'delete-sessions', 'fetch-models', 'test-provider',
+  'test-search-provider', 'capture-ready', 'translation-content-height', 'orb-drag', 'orb-hover',
+  'panel-resize', 'orb-activate', 'shortcut-command',
+]);
+
+async function retryFailedSearch(payload, search) {
+  const s = requireSession(payload.id), mode = requireMode(s, payload.mode);
+  const reply = s.threads[mode].messages.find(item => item.id === payload.messageId && item.role === 'assistant');
+  if (!reply || reply.search?.status !== 'failed') throw new Error('这条回答没有可重试的联网请求。');
+  await startRequest(payload, reply.requestQuestion || '', { retryReply: reply, forceSearch: search, withoutSearch: !search });
+}
+
+const handlers = {
+  'orb-activate': async () => {
+    const work = orbActivationWork.then(async () => {
+      if (settings.prefs.orbAction === 'capture') return handle('start-capture');
+      if (desktop.isPanelVisible()) {
+        if (!(await desktop.flushDrafts({ allowSettingsErrors: true }))) throw new Error('会话草稿尚未保存，请检查当前提示后重试。');
+        desktop.hidePanel();desktop.closeMenu?.();await emit();return null;
+      }
+      return handle('open-latest-session');
+    });
+    // 连续点击依次执行开关，失败不阻塞后续点击；不并行唤回同一个原生窗口。
+    orbActivationWork = work.catch(() => {});
+    return work;
+  },
+  bootstrap: async () => ({ ...await state(), pinFeedback: null, pinFeedbackBaseline: pinFeedback?.id || null }),
+  'get-source-icon': async payload => {
+    if (verificationDirectory) return '';
+    const s = requireSession(payload.id), mode = requireMode(s, payload.mode);
+    const answer = s.threads[mode].messages.find(message => message.id === payload.messageId && message.role === 'assistant');
+    const source = answer?.search?.sources?.find(item => item.id === payload.sourceId);
+    sourceIcons ||= createSourceIcons({
+      decodeImage: buffer => decodeSourceIcon(buffer, nativeImage),
+      proxyFetch: (url, options) => {
+        sourceIconFetch ||= createSourceIconProxy(electronSession.fromPartition('pickgloss-source-icons', { cache: false }));
+        return sourceIconFetch(url, options);
+      },
+    });
+    return source ? sourceIcons.get(source.url) : '';
+  },
+  'menu-ready': payload => desktop.menuReady(payload),
+  'menu-close': payload => desktop.closeMenu(payload),
+  'shortcut-recording': async payload => {
+    if (Object.keys(payload).some(key => key !== 'active') || typeof payload.active !== 'boolean') throw new Error('快捷键录制参数无效。');
+    if (payload.active && (view !== 'settings' || settingsSection !== 'shortcuts')) throw new Error('请先打开快捷键设置。');
+    return shortcuts.setRecording(payload.active);
+  },
+  'shortcut-command': async payload => {
+    if (Object.keys(payload).some(key => key !== 'command') || !COMMANDS.includes(payload.command)) throw new Error('快捷功能不存在。');
+    const command = payload.command;
+    const actions = { paste: ['navigate', { view: 'paste' }], capture: ['start-capture', {}],
+      'toggle-pin': ['pin', { pinned: !pinned }], 'toggle-wide': ['wide', { wide: !wide }], history: ['open-history', {}],
+      appearance: ['open-appearance', {}], 'toggle-orb': ['show-orb', { visible: settings.prefs.showOrb === false }],
+      'toggle-selection': ['toggle-selection', {}], 'close-panel': ['close', {}] };
+    if (command === 'stop') {
+      const current = active();
+      if (!current) { desktop.closeMenu?.(); return null; }
+      return handle('stop', { id: current.id, mode: current.activeMode });
+    }
+    if (command === 'toggle-pin' || command === 'toggle-wide') desktop.openPanel(undefined, { preserveTransition: true });
+    return handle(...actions[command]);
+  },
+  'new-text': async payload => {
+    const selected=text(payload.text,12000,'选定文字',false).trim();
+    const context=text(payload.context||'',6000,'上下文').trim();
+    const s=await createSession({kind:'text',text:selected,context,contextOrigin:context?'手动补充的段落':'',source:{app:'手动粘贴',title:'',method:'用户输入'},activeMode:'context'});
+    cache.set(s.id,s);activeId=s.id;view='explain';rememberHistory(s);return {id:s.id,mode:s.activeMode};
+  },
+  'set-context': async payload => {
+    const s=requireSession(payload.id);if(s.kind!=='text')throw new Error('截图会话请使用截图说明。');
+    if(s.threads.context.messages.length)throw new Error('这段上下文已用于解释；修改材料请新建会话。');
+    s.context=text(payload.context,6000,'上下文',false).trim();s.contextOrigin='手动补充的段落';s.contextReason='';s.contextPending=false;s.activeMode='context';await persist(s);if(activeId===s.id)view='explain';
+  },
+  'select-context': async payload => {
+    const s=requireSession(payload.id);if(s.kind!=='text')throw new Error('截图会话请使用截图说明。');
+    if(s.threads.context.messages.length)throw new Error('这段上下文已用于解释；修改材料请新建会话。');
+    desktop.startContextSelection(s.id);view='explain';
+  },
+  'set-note': async payload => {
+    const s=requireSession(payload.id);if(s.kind!=='image')throw new Error('当前不是截图会话。');
+    if(s.threads.visual.messages.length)throw new Error('截图说明已用于解释；更多要求可以继续追问。');
+    s.note=text(payload.note||'',4000,'截图说明');await persist(s);
+  },
+  'set-mode': async payload => {
+    const s=requireSession(payload.id);requireMode(s,payload.mode);
+    s.activeMode=payload.mode;if(activeId===s.id)view='explain';await persist(s);
+  },
+  'set-draft': async payload => {const s=requireSession(payload.id),mode=requireMode(s,payload.mode);s.threads[mode].draft=text(payload.draft||'',4000,'追问');await persist(s);},
+  'set-web-search': async payload => {
+    if (typeof payload.enabled !== 'boolean') throw new Error('联网搜索状态无效。');
+    const s = requireSession(payload.id);
+    const update = searchPreferenceWrite.catch(() => {}).then(async () => {
+      const previousSessionValue = s.webSearchEnabled;
+      const previousDefaultValue = settings.prefs.webSearchEnabled;
+      const savedSettings = await store.saveSettings({prefs:{webSearchEnabled:payload.enabled}});
+      settings = savedSettings;
+      s.webSearchEnabled = payload.enabled;
+      try { await persist(s); }
+      catch (error) {
+        s.webSearchEnabled = previousSessionValue;
+        try { settings = await store.saveSettings({prefs:{webSearchEnabled:previousDefaultValue}}); }
+        catch { settings = savedSettings; throw new Error('会话状态保存失败，且无法恢复全局联网默认值。'); }
+        throw error;
+      }
+    });
+    searchPreferenceWrite = update.catch(() => {});
+    await update;
+  },
+  'retry-search': payload => retryFailedSearch(payload, true),
+  'retry-without-search': payload => retryFailedSearch(payload, false),
+  'start-explanation': async payload => { if(activeId===payload.id)view='explain';await startRequest(payload); },
+  'send-question': async payload => {const q=text(payload.question,4000,'追问',false).trim();if(activeId===payload.id)view='explain';await startRequest(payload,q);},
+  stop: async payload => {const s=requireSession(payload.id);jobs.get(s.id+':'+requireMode(s,payload.mode))?.abort.abort();},
+  'copy-answer': async payload => {
+    if (verificationDirectory) throw new Error('隔离验证模式不会改动系统剪贴板。');
+    const s = requireSession(payload.id), mode = requireMode(s, payload.mode);
+    const message = s.threads[mode].messages.find(item => item.id === payload.messageId && item.role === 'assistant');
+    if (!message?.content) throw new Error('这条回答还没有可复制的内容。');
+    clipboard.writeText(message.content);
+    return null;
+  },
+  'open-link': async payload => {
+    if (verificationDirectory) throw new Error('隔离验证模式不会打开外部链接。');
+    const url = new URL(text(payload.url, 8192, '链接地址', false));
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('只支持打开网页链接。');
+    await shell.openExternal(url.href);
+    return null;
+  },
+  favorite: async payload => {
+    const s=cache.get(payload.id)||await store.getSession(payload.id);if(!s)throw new Error('会话不存在。');
+    s.saved=!!payload.saved;cache.set(s.id,s);await persist(s);
+  },
+  'rename-session': async payload => {
+    const title = text(payload.title, 200, '会话标题', false).trim();
+    const saved = await store.updateSession(payload.id, { title });
+    const cached = cache.get(saved.id);
+    if (cached) { cached.title = saved.title; cached.updatedAt = saved.updatedAt; cached.lastActivityAt = saved.lastActivityAt; }
+    rememberHistory(saved);
+  },
+  'open-session': async payload => { await selectSession(payload.id);desktop.openPanel(); },
+  'open-latest-session': async () => {
+    if (!(await desktop.flushDrafts({ allowSettingsErrors: true }))) throw new Error('会话草稿尚未保存，请检查当前提示后重试。');
+    await loadHistory();
+    // 不沿用管理页的搜索与收藏筛选，也不创建空白会话或重新请求模型。
+    const latest = queryHistory(historyCache)[0];
+    if (latest) await selectSession(latest.id); else view = 'paste';
+    desktop.openPanel();
+  },
+  'open-history': async () => { historyOpenId++;invalidateHistory();view='history';await loadHistory();desktop.openPanel(); },
+  'refresh-history': async () => { invalidateHistory();await loadHistory(); },
+  'search-history': async payload => { historyQuery=text(payload.query ?? '',1000,'搜索关键词');historySavedOnly=payload.savedOnly===true; },
+  'delete-session': async payload => { await deleteSession(payload.id);view='history'; },
+  'delete-sessions': async payload => {
+    if (!Array.isArray(payload.ids) || !payload.ids.length || payload.ids.length > 500) throw new Error('请选择 1 至 500 个会话移入回收站。');
+    // 先校验全部标识，避免非法请求在处理中途才失败。
+    const ids = [...new Set(payload.ids.map(id => uuid(id)))], deletedIds = [], failed = [];
+    for (const id of ids) {
+      try { await deleteSession(id); deletedIds.push(id); }
+      catch (error) {
+        const uncertain = error.code === 'TRASH_UNCERTAIN' || error.absent === true;
+        failed.push({ id, uncertain, absent: error.absent === true,
+          error: uncertain ? '无法确认回收结果，请刷新历史并检查系统回收站，避免重复操作。' : ['TRASH_FAILED', 'TRASH_UNAVAILABLE'].includes(error.code) ? error.message : '此会话未能移入回收站，请刷新历史核对后再操作。' });
+      }
+    }
+    view='history';await emit();return { deletedIds, failed };
+  },
+  'open-settings': payload => { if(view!=='settings')settingsReturn=view;settingsSection=payload.section==='general'?'general':'service';view='settings';desktop.openPanel(); },
+  'open-appearance': () => { if(view!=='settings')settingsReturn=view;settingsSection='appearance';view='settings';desktop.openPanel(); },
+  'open-shortcuts': () => { if(view!=='settings')settingsReturn=view;settingsSection='shortcuts';view='settings';desktop.openPanel(); },
+  'check-update': async () => {
+    if (!updateCheck) throw new Error('当前运行模式不提供更新检查。');
+    // 手动检查穿透退避，避免限流或代理拦截后按钮长期无响应。
+    return updateCheck.check({ force: true });
+  },
+  'open-update-release': async () => {
+    const release = updateCheck?.snapshot().available;
+    if (!release) throw new Error('未发现当前发行版可下载的新版。');
+    await shell.openExternal(release.url);
+    return null;
+  },
+  'use-current-startup': async () => {
+    if (!startupSwitchAvailable || settings.prefs.launchAtLogin !== true) throw new Error('当前没有需要切换的开机启动入口。');
+    await syncLoginItem({ enabled: true, switching: true });
+  },
+  'save-settings': async payload => {
+    if (payload.autosave !== undefined && typeof payload.autosave !== 'boolean') throw new Error('自动保存状态无效。');
+    await searchPreferenceWrite;
+    if (verificationDirectory) {
+      for (const config of [payload.text, payload.vision, payload.translation, payload.ocr, payload.search]) requireVerificationLocalService(config);
+      for (const profiles of Object.values(payload.serviceProfiles || {})) for (const config of Object.values(profiles || {})) requireVerificationLocalService(config);
+    }
+    let previous;
+    const persistSettings = async () => { previous=settings; settings=await store.saveSettings(payload); return settings; };
+    if (shortcuts && payload.prefs?.shortcuts !== undefined) await shortcuts.apply(payload.prefs.shortcuts, persistSettings);
+    else if (shortcuts) await shortcuts.save(persistSettings);
+    else await persistSettings();
+    if (previous.prefs.launchAtLogin !== settings.prefs.launchAtLogin) {
+      try { await syncLoginItem({ enabled: settings.prefs.launchAtLogin }); }
+      catch (error) {
+        const rollback = Object.fromEntries(Object.keys(payload.prefs || {}).map(key => [key, previous.prefs[key]]));
+        settings = await store.saveSettings({ prefs: rollback });
+        throw error;
+      }
+    }
+    updateCheck?.setAutomatic(settings.prefs.updateCheckEnabled);
+    if (previous.prefs.showOrb !== settings.prefs.showOrb) desktop.setOrb(!verificationDirectory && settings.prefs.showOrb!==false);
+    desktop.setOrbPreferences(settings.prefs);
+    if (previous.prefs.selectionEnabled !== settings.prefs.selectionEnabled) desktop.startSelection(!verificationDirectory && settings.prefs.selectionEnabled!==false);
+    if (JSON.stringify(previous.prefs.appearance) !== JSON.stringify(settings.prefs.appearance)) desktop.setAppearance(settings.prefs.appearance);
+    // 外观编辑会连续预览与保存，保存后留在当前页面以便继续调整。
+    if (payload.autosave !== true && (payload.text !== undefined || payload.vision !== undefined || payload.translation !== undefined || payload.ocr !== undefined || payload.search !== undefined || (payload.prefs?.appearance === undefined && payload.prefs?.shortcuts === undefined && payload.prefs?.pinSound === undefined))) view=settingsReturn;
+    return settings;
+  },
+  'reset-general-settings': async () => {
+    // 先排空旧尺寸写入，防止迟到的窗口保存覆盖本次默认尺寸。
+    if (await desktop.flushWindowState() === false) throw new Error('窗口设置尚未保存，请重试恢复常规设置。');
+    const geometry = { ...settings.prefs.windowGeometry, sizes: defaultWindowGeometry().sizes };
+    await handle('save-settings', { prefs: { ...generalSettingsDefaults(), windowGeometry: geometry }, autosave: true });
+    wide = desktop.restoreWindowState(geometry);
+    if (await desktop.flushWindowState() === false) throw new Error('常规选项已恢复，但窗口状态暂未写入磁盘，请重试。');
+    return settings;
+  },
+  'fetch-models': async payload => {
+    if (!['text', 'vision', 'translation', 'ocr'].includes(payload.kind)) throw new Error('模型类型无效。');
+    const input = payload.config || {};
+    const configs = await store.getSettings({ serviceSecrets: { [payload.kind]: serviceSecretSelection(input) } });
+    const providerId = input.providerId || configs[payload.kind]?.providerId;
+    if (payload.kind === 'ocr' ? providerId !== 'custom' : !MODEL_PROVIDERS.some(provider => provider.id === providerId)) throw new Error('模型服务无效。');
+    const current = savedModelConfig(configs, payload.kind, input);
+    const baseUrl = input.baseUrl ?? current.baseUrl;
+    if (current.apiKey && !input.apiKey && !input.clearKey && new URL(baseUrl).origin !== new URL(current.baseUrl).origin) throw new Error('服务地址已变更，请重新输入密钥或明确清除已有密钥。');
+    const config = { baseUrl, apiKey: input.clearKey ? '' : input.apiKey || current.apiKey || '' };
+    requireVerificationLocalService(config);
+    return listModels({ config, fetchImpl: (...args) => net.fetch(...args) });
+  },
+  'test-provider': async payload => {
+    if(!['text','vision','translation','ocr'].includes(payload.kind))throw new Error('模型类型无效。');
+    const requested=payload.config||{};
+    const {source}=resolveProvider({[payload.kind]:requested},payload.kind);
+    const inputDraft = source === payload.kind ? requested : payload.fallbackConfig || undefined;
+    const configs = await store.getSettings({ serviceSecrets: { [source]: serviceSecretSelection(inputDraft) } });
+    if (payload.kind === 'ocr' && (requested.providerId || configs.ocr?.providerId) !== 'custom') throw new Error('请先选择自定义 OCR 模型。');
+    const current = savedModelConfig(configs, source, inputDraft);
+    const input = inputDraft || current;
+    if(current?.apiKey&&!input.apiKey&&!input.clearKey&&new URL(input.baseUrl).origin!==new URL(current.baseUrl).origin)throw new Error('服务地址已变更，请重新输入密钥或明确清除已有密钥。');
+    const config={baseUrl:input.baseUrl,model:input.model,apiKey:input.clearKey?'':input.apiKey||current?.apiKey||''};
+    requireVerificationLocalService(config);
+    const fetchImpl = (...args) => net.fetch(...args);
+    if (payload.kind === 'ocr') {
+      await testOcrModel({ config, fetchImpl });
+      return { message: 'OCR 模型已识别测试图片中的文字。' };
+    }
+    await testProvider({config,vision:payload.kind==='vision',translation:payload.kind==='translation',fetchImpl});
+    return {message:source!==payload.kind?`已使用文字模型完成${payload.kind==='translation'?'翻译':'识图'}测试；实际效果仍需用具体内容体验。`:'测试请求成功；具体模型回答质量仍需用实际内容体验。'};
+  },
+  'test-search-provider': async payload => {
+    const input=payload.config || {};
+    const configs = await store.getSettings({ serviceSecrets: { search: serviceSecretSelection(input) } });
+    const providerId=input.providerId || configs.search?.providerId;
+    const current=providerId && providerId!==configs.search?.providerId ? configs.serviceProfiles?.search?.[providerId] || {} : configs.search || {};
+    const config={providerId,protocol:providerId==='custom'?(input.protocol ?? current.protocol ?? 'exa'):providerId,
+      baseUrl:input.baseUrl ?? current.baseUrl,apiKey:input.clearKey?'':input.apiKey||current.apiKey||''};
+    if(current.apiKey&&!input.apiKey&&!input.clearKey&&new URL(config.baseUrl).origin!==new URL(current.baseUrl).origin)throw new Error('搜索服务地址已变更，请重新输入密钥或明确清除已有密钥。');
+    requireVerificationLocalService(config);
+    const sources=await searchWeb({config,query:'PickGloss 搜索连接测试',fetchImpl:(...args)=>net.fetch(...args)});
+    return {message:`搜索服务已响应，返回 ${sources.length} 条可用来源。`};
+  },
+  'start-capture': async payload => {
+    if(verificationDirectory)throw new Error('隔离验证模式不会读取实际屏幕。');
+    if (payload.mode !== undefined && !['explain', 'translate'].includes(payload.mode)) throw new Error('截图模式无效。');
+    // 等待此前语言选择落盘；重新框选也直接带入当前选框，避免沿用上次译文的语言。
+    settings = payload.options === undefined ? await store.getSettings()
+      : await store.saveSettings({ prefs: { screenshotTranslation: { ...payload.options, showOriginal: false } } });
+    captureMode = payload.mode ?? settings.prefs.captureDefaultMode ?? 'explain';
+    if (translationJob) { translationJob.abort.abort(); if (translation) translation.status='stopped'; }
+    await desktop.beginCapture({ mode: captureMode });
+  },
+  'capture-ready': payload => desktop.captureReady(payload),
+  'capture-done': async payload => {
+    if (payload.mode !== undefined && !['explain', 'translate'].includes(payload.mode)) throw new Error('截图模式无效。');
+    if (payload.mode === 'translate') {
+      const options = translationOptions(payload.options ?? settings.prefs.screenshotTranslation);
+      await desktop.restoreCaptureSource?.(payload.rect);
+      const captured = desktop.finishCaptureWithPlacement(payload.rect, { bindSource: true });
+      startScreenshotTranslation(captured.imageData, captured.placement, options);
+      return;
+    }
+    const imageData=desktop.finishCapture(payload.rect);
+    const s=await createSession({kind:'image',text:'截图讲解',imageData,note:'',source:{app:'屏幕框选',title:'',method:'用户框选'},activeMode:'visual'});
+    cache.set(s.id,s);activeId=s.id;view='preview';rememberHistory(s);desktop.openPanel();
+    if (settings.prefs.captureExplainMode === 'prompt') return;
+    try { await startRequest({id:s.id,mode:'visual'});view='explain'; }
+    catch (error) { view='preview';status.error=error.message || '截图已保留，请检查识图配置后重试。'; }
+  },
+  'capture-cancel': () => desktop.cancelCapture(),
+  'retry-translation': async payload => {
+    const item = currentTranslation(payload.id);
+    if (payload.pendingOnly !== undefined && typeof payload.pendingOnly !== 'boolean') throw new Error('局部重试参数无效。');
+    const previousResult = payload.pendingOnly === true && item.pendingIds?.length ? item : null;
+    const recognitionMode = previousResult?.fallbackReason === 'manual' ? 'vision' : payload.recognitionMode ?? 'auto';
+    const options = { ...(payload.options ?? item.options) };
+    if (item.overlayAvailable === false || item.sourceInvalid) options.displayMode = settings.prefs.screenshotTranslation.displayMode;
+    startScreenshotTranslation(item.imageData, item.placement, options, recognitionMode, previousResult);
+  },
+  'set-translation-preferences': async payload => {
+    const options = payload.options;
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Object.keys(options).some(key => !['sourceLanguage', 'targetLanguage', 'translationMode', 'searchEnabled', 'searchScope'].includes(key))) throw new Error('截图翻译设置无效。');
+    settings = await store.saveSettings({ prefs: { screenshotTranslation: { ...options, showOriginal: false } } });
+  },
+  'pin-translation-controls': async payload => {
+    const item = currentTranslation(payload.id);
+    if (typeof payload.pinned !== 'boolean') throw new Error('翻译菜单置顶状态无效。');
+    desktop.setTranslationControlsPinned(payload.pinned);
+    item.controlsPinned = payload.pinned;
+  },
+  'set-translation-options': async payload => {
+    const item = currentTranslation(payload.id), options = translationOptions({ ...item.options, ...payload.options });
+    if (item.sourceInvalid && options.displayMode === 'overlay') throw new Error('来源窗口或位置已变化，请重新框选后覆盖译文。');
+    if (item.overlayAvailable === false && options.displayMode === 'overlay') throw new Error('当前识别结果没有文字位置，请查看对照翻译。');
+    if (options.displayMode === 'compare') options.showOriginal = false;
+    if (['sourceLanguage', 'targetLanguage', 'translationMode', 'searchEnabled', 'searchScope'].some(key => options[key] !== item.options[key])) throw new Error('修改翻译设置后请重新翻译。');
+    // 显示切换不覆盖下拉框刚保存的语言，也不保存临时的原图状态。
+    settings = await store.saveSettings({ prefs: { screenshotTranslation: { displayMode: options.displayMode, showOriginal: false } } });
+    currentTranslation(payload.id);
+    item.options = options; layoutTranslation(item, { activate: true });
+  },
+  'translation-content-height': payload => {
+    const item = translation && payload?.id === translation.id ? translation : null;
+    if (!item) return null;
+    const contentHeight = payload?.contentHeight;
+    if (typeof contentHeight !== 'number' || !Number.isFinite(contentHeight) || contentHeight < 80 || contentHeight > 1_000_000) {
+      throw new Error('截图翻译内容高度无效。');
+    }
+    if (item.options.displayMode !== 'compare') return null;
+    item.contentHeight = contentHeight;
+    const bounds = desktop.resizeTranslationHeight(item.placement, contentHeight);
+    if (bounds) item.layout = { ...item.layout, controlBounds: bounds, controls: { ...item.layout.controls, width: bounds.width, height: bounds.height } };
+    // 专用测量反馈只调整临时窗口，不重播状态，以免打断展开来源或滚动位置。
+    return null;
+  },
+  'preview-translation-original': async payload => {
+    const item = currentTranslation(payload.id);
+    if (typeof payload.visible !== 'boolean') throw new Error('原图预览状态无效。');
+    item.options = { ...item.options, showOriginal: item.options.displayMode === 'overlay' && payload.visible };
+  },
+  'copy-translation': async payload => {
+    const item = currentTranslation(payload.id);
+    if (!['complete', 'partial'].includes(item.status)) throw new Error('翻译尚未完成。');
+    clipboard.writeText(item.blocks.map(block => {
+      const translated = block.status === 'failed' ? `〔翻译失败〕${block.text}` : block.translation;
+      return payload.includeOriginal ? `${block.text}\n${translated}` : translated;
+    }).join('\n\n'));
+    return null;
+  },
+  'translation-source-invalid': async payload => {
+    if (translation && payload.placement === translation.placement) {
+      translation.sourceInvalid = true;
+      translation.placement.sourceInvalid = true;
+      translation.sourceWarning = payload.reason === 'moved' ? '来源窗口已移动，请重新框选以覆盖译文。'
+        : payload.reason === 'context-invalid' ? '原页面已变化或无法确认，已改为对照显示；请重新框选后覆盖。'
+        : '来源窗口跟踪已中断，已改为对照显示；重启应用后可恢复覆盖。';
+      translation.options = { ...translation.options, displayMode: 'compare', showOriginal: false };
+      layoutTranslation(translation);
+    }
+  },
+  'translation-source-closed': async payload => {
+    if (translation && payload.placement === translation.placement) {
+      translationJob?.abort.abort(); translation = null; desktop.hideTranslation();
+    }
+  },
+  'close-translation': async payload => { currentTranslation(payload.id);translationJob?.abort.abort();translation=null;desktop.hideTranslation(); },
+  'selection-open': () => desktop.acceptSelection(),
+  navigate: async payload => {
+    if(!['paste','explain','preview','context','settings','history'].includes(payload.view))throw new Error('页面不存在。');
+    if(payload.view==='history'){historyOpenId++;invalidateHistory();}view=payload.view;desktop.openPanel();
+  },
+  pin: async payload => {
+    const next=!!payload.pinned;
+    if(next!==pinned){pinned=next;desktop.setPinned(pinned);pinFeedback={id:randomUUID(),enabled:pinned};}
+  },
+  wide: async payload => { wide=!!payload.wide;desktop.setWide(wide); },
+  'orb-drag': payload => desktop.dragOrb(payload),
+  'orb-hover': payload => desktop.hoverOrb(payload.active),
+  'panel-resize': payload => desktop.resizePanel(payload),
+  'reset-window-size': () => { wide=desktop.resetPanelSize(); },
+  'show-orb': async payload => { if(verificationDirectory)throw new Error('隔离验证模式不会显示悬浮球。');await store.saveSettings({prefs:{showOrb:!!payload.visible}});settings=await store.getSettings();desktop.setOrb(settings.prefs.showOrb); },
+  'toggle-selection': async () => { if(verificationDirectory)throw new Error('隔离验证模式不会开启划词入口。');await store.saveSettings({prefs:{selectionEnabled:settings.prefs.selectionEnabled===false}});settings=await store.getSettings();desktop.startSelection(settings.prefs.selectionEnabled!==false); },
+  close: () => desktop.hidePanel(),
+  menu: payload => { desktop.menu(payload); },
+  quit: () => quit(),
+};
+
+const actionRegistry = createActionRegistry(handlers);
+
+async function dispatch(action, payload = {}) {
   if(!payload || typeof payload!=='object' || Array.isArray(payload))throw new Error('操作参数无效。');
   if (shortcuts?.snapshot().recording && (action === 'close' || ['open-settings','open-appearance','open-history','open-session','open-latest-session','navigate','new-text','start-capture','selection-open'].includes(action))) {
     try { await shortcuts.setRecording(false); } catch (error) { status.error=error.message; }
   }
-  let result=null;
-  switch(action) {
-    case 'orb-activate': {
-      const work = orbActivationWork.then(async () => {
-        if (settings.prefs.orbAction === 'capture') return handle('start-capture');
-        if (desktop.isPanelVisible()) {
-          if (!(await desktop.flushDrafts({ allowSettingsErrors: true }))) throw new Error('会话草稿尚未保存，请检查当前提示后重试。');
-          desktop.hidePanel();desktop.closeMenu?.();await emit();return null;
-        }
-        return handle('open-latest-session');
-      });
-      // 连续点击依次执行开关，失败不阻塞后续点击；不并行唤回同一个原生窗口。
-      orbActivationWork = work.catch(() => {});
-      return work;
-    }
-    case 'bootstrap': return { ...await state(), pinFeedback: null, pinFeedbackBaseline: pinFeedback?.id || null };
-    case 'get-source-icon': {
-      if (verificationDirectory) return '';
-      const s = requireSession(payload.id), mode = requireMode(s, payload.mode);
-      const answer = s.threads[mode].messages.find(message => message.id === payload.messageId && message.role === 'assistant');
-      const source = answer?.search?.sources?.find(item => item.id === payload.sourceId);
-      sourceIcons ||= createSourceIcons({
-        decodeImage: buffer => decodeSourceIcon(buffer, nativeImage),
-        proxyFetch: (url, options) => {
-          sourceIconFetch ||= createSourceIconProxy(electronSession.fromPartition('pickgloss-source-icons', { cache: false }));
-          return sourceIconFetch(url, options);
-        },
-      });
-      return source ? sourceIcons.get(source.url) : '';
-    }
-    case 'menu-ready': return desktop.menuReady(payload);
-    case 'menu-close': return desktop.closeMenu(payload);
-    case 'shortcut-recording': {
-      if (Object.keys(payload).some(key => key !== 'active') || typeof payload.active !== 'boolean') throw new Error('快捷键录制参数无效。');
-      if (payload.active && (view !== 'settings' || settingsSection !== 'shortcuts')) throw new Error('请先打开快捷键设置。');
-      result=await shortcuts.setRecording(payload.active);break;
-    }
-    case 'shortcut-command': {
-      if (Object.keys(payload).some(key => key !== 'command') || !COMMANDS.includes(payload.command)) throw new Error('快捷功能不存在。');
-      const command = payload.command;
-      const actions = { paste: ['navigate', { view: 'paste' }], capture: ['start-capture', {}],
-        'toggle-pin': ['pin', { pinned: !pinned }], 'toggle-wide': ['wide', { wide: !wide }], history: ['open-history', {}],
-        appearance: ['open-appearance', {}], 'toggle-orb': ['show-orb', { visible: settings.prefs.showOrb === false }],
-        'toggle-selection': ['toggle-selection', {}], 'close-panel': ['close', {}] };
-      if (command === 'stop') {
-        const current = active();
-        if (!current) { desktop.closeMenu?.(); return null; }
-        return handle('stop', { id: current.id, mode: current.activeMode });
-      }
-      if (command === 'toggle-pin' || command === 'toggle-wide') desktop.openPanel(undefined, { preserveTransition: true });
-      return handle(...actions[command]);
-    }
-    case 'new-text': {
-      const selected=text(payload.text,12000,'选定文字',false).trim();
-      const context=text(payload.context||'',6000,'上下文').trim();
-      const s=await createSession({kind:'text',text:selected,context,contextOrigin:context?'手动补充的段落':'',source:{app:'手动粘贴',title:'',method:'用户输入'},activeMode:'context'});
-      cache.set(s.id,s);activeId=s.id;view='explain';rememberHistory(s);result={id:s.id,mode:s.activeMode};break;
-    }
-    case 'set-context': {
-      const s=requireSession(payload.id);if(s.kind!=='text')throw new Error('截图会话请使用截图说明。');
-      if(s.threads.context.messages.length)throw new Error('这段上下文已用于解释；修改材料请新建会话。');
-      s.context=text(payload.context,6000,'上下文',false).trim();s.contextOrigin='手动补充的段落';s.contextReason='';s.contextPending=false;s.activeMode='context';await persist(s);if(activeId===s.id)view='explain';break;
-    }
-    case 'select-context': {
-      const s=requireSession(payload.id);if(s.kind!=='text')throw new Error('截图会话请使用截图说明。');
-      if(s.threads.context.messages.length)throw new Error('这段上下文已用于解释；修改材料请新建会话。');
-      desktop.startContextSelection(s.id);view='explain';break;
-    }
-    case 'set-note': {
-      const s=requireSession(payload.id);if(s.kind!=='image')throw new Error('当前不是截图会话。');
-      if(s.threads.visual.messages.length)throw new Error('截图说明已用于解释；更多要求可以继续追问。');
-      s.note=text(payload.note||'',4000,'截图说明');await persist(s);break;
-    }
-    case 'set-mode': {
-      const s=requireSession(payload.id);requireMode(s,payload.mode);
-      s.activeMode=payload.mode;if(activeId===s.id)view='explain';await persist(s);break;
-    }
-    case 'set-draft': {const s=requireSession(payload.id),mode=requireMode(s,payload.mode);s.threads[mode].draft=text(payload.draft||'',4000,'追问');await persist(s);break;}
-    case 'set-web-search': {
-      if (typeof payload.enabled !== 'boolean') throw new Error('联网搜索状态无效。');
-      const s = requireSession(payload.id);
-      const update = searchPreferenceWrite.catch(() => {}).then(async () => {
-        const previousSessionValue = s.webSearchEnabled;
-        const previousDefaultValue = settings.prefs.webSearchEnabled;
-        const savedSettings = await store.saveSettings({prefs:{webSearchEnabled:payload.enabled}});
-        settings = savedSettings;
-        s.webSearchEnabled = payload.enabled;
-        try { await persist(s); }
-        catch (error) {
-          s.webSearchEnabled = previousSessionValue;
-          try { settings = await store.saveSettings({prefs:{webSearchEnabled:previousDefaultValue}}); }
-          catch { settings = savedSettings; throw new Error('会话状态保存失败，且无法恢复全局联网默认值。'); }
-          throw error;
-        }
-      });
-      searchPreferenceWrite = update.catch(() => {});
-      await update;break;
-    }
-    case 'retry-search':
-    case 'retry-without-search': {
-      const s = requireSession(payload.id), mode = requireMode(s,payload.mode);
-      const reply = s.threads[mode].messages.find(item => item.id === payload.messageId && item.role === 'assistant');
-      if (!reply || reply.search?.status !== 'failed') throw new Error('这条回答没有可重试的联网请求。');
-      await startRequest(payload,reply.requestQuestion || '',{retryReply:reply,forceSearch:action==='retry-search',withoutSearch:action==='retry-without-search'});break;
-    }
-    case 'start-explanation': if(activeId===payload.id)view='explain';await startRequest(payload);break;
-    case 'send-question': {const q=text(payload.question,4000,'追问',false).trim();if(activeId===payload.id)view='explain';await startRequest(payload,q);break;}
-    case 'stop': {const s=requireSession(payload.id);jobs.get(s.id+':'+requireMode(s,payload.mode))?.abort.abort();break;}
-    case 'copy-answer': {
-      if (verificationDirectory) throw new Error('隔离验证模式不会改动系统剪贴板。');
-      const s = requireSession(payload.id), mode = requireMode(s, payload.mode);
-      const message = s.threads[mode].messages.find(item => item.id === payload.messageId && item.role === 'assistant');
-      if (!message?.content) throw new Error('这条回答还没有可复制的内容。');
-      clipboard.writeText(message.content);
-      return null;
-    }
-    case 'open-link': {
-      if (verificationDirectory) throw new Error('隔离验证模式不会打开外部链接。');
-      const url = new URL(text(payload.url, 8192, '链接地址', false));
-      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('只支持打开网页链接。');
-      await shell.openExternal(url.href);
-      return null;
-    }
-    case 'favorite': {
-      const s=cache.get(payload.id)||await store.getSession(payload.id);if(!s)throw new Error('会话不存在。');
-      s.saved=!!payload.saved;cache.set(s.id,s);await persist(s);break;
-    }
-    case 'rename-session': {
-      const title = text(payload.title, 200, '会话标题', false).trim();
-      const saved = await store.updateSession(payload.id, { title });
-      const cached = cache.get(saved.id);
-      if (cached) { cached.title = saved.title; cached.updatedAt = saved.updatedAt; cached.lastActivityAt = saved.lastActivityAt; }
-      rememberHistory(saved); break;
-    }
-    case 'open-session': await selectSession(payload.id);desktop.openPanel();break;
-    case 'open-latest-session': {
-      if (!(await desktop.flushDrafts({ allowSettingsErrors: true }))) throw new Error('会话草稿尚未保存，请检查当前提示后重试。');
-      await loadHistory();
-      // 不沿用管理页的搜索与收藏筛选，也不创建空白会话或重新请求模型。
-      const latest = queryHistory(historyCache)[0];
-      if (latest) await selectSession(latest.id); else view = 'paste';
-      desktop.openPanel(); break;
-    }
-    case 'open-history': historyOpenId++;invalidateHistory();view='history';await loadHistory();desktop.openPanel();break;
-    case 'refresh-history': invalidateHistory();await loadHistory();break;
-    case 'search-history':
-      historyQuery=text(payload.query ?? '',1000,'搜索关键词');historySavedOnly=payload.savedOnly===true;break;
-    case 'delete-session': {
-      await deleteSession(payload.id);view='history';break;
-    }
-    case 'delete-sessions': {
-      if (!Array.isArray(payload.ids) || !payload.ids.length || payload.ids.length > 500) throw new Error('请选择 1 至 500 个会话移入回收站。');
-      // 先校验全部标识，避免非法请求在处理中途才失败。
-      const ids = [...new Set(payload.ids.map(id => uuid(id)))], deletedIds = [], failed = [];
-      for (const id of ids) {
-        try { await deleteSession(id); deletedIds.push(id); }
-        catch (error) {
-          const uncertain = error.code === 'TRASH_UNCERTAIN' || error.absent === true;
-          failed.push({ id, uncertain, absent: error.absent === true,
-            error: uncertain ? '无法确认回收结果，请刷新历史并检查系统回收站，避免重复操作。' : ['TRASH_FAILED', 'TRASH_UNAVAILABLE'].includes(error.code) ? error.message : '此会话未能移入回收站，请刷新历史核对后再操作。' });
-        }
-      }
-      view='history';await emit();return { deletedIds, failed };
-    }
-    case 'open-settings': if(view!=='settings')settingsReturn=view;settingsSection=payload.section==='general'?'general':'service';view='settings';desktop.openPanel();break;
-    case 'open-appearance': if(view!=='settings')settingsReturn=view;settingsSection='appearance';view='settings';desktop.openPanel();break;
-    case 'open-shortcuts': if(view!=='settings')settingsReturn=view;settingsSection='shortcuts';view='settings';desktop.openPanel();break;
-    case 'check-update':
-      if (!updateCheck) throw new Error('当前运行模式不提供更新检查。');
-      // 手动检查穿透退避，避免限流或代理拦截后按钮长期无响应。
-      return updateCheck.check({ force: true });
-    case 'open-update-release': {
-      const release = updateCheck?.snapshot().available;
-      if (!release) throw new Error('未发现当前发行版可下载的新版。');
-      await shell.openExternal(release.url);
-      return null;
-    }
-    case 'use-current-startup':
-      if (!startupSwitchAvailable || settings.prefs.launchAtLogin !== true) throw new Error('当前没有需要切换的开机启动入口。');
-      await syncLoginItem({ enabled: true, switching: true });
-      break;
-    case 'save-settings': {
-      if (payload.autosave !== undefined && typeof payload.autosave !== 'boolean') throw new Error('自动保存状态无效。');
-      await searchPreferenceWrite;
-      if (verificationDirectory) {
-        for (const config of [payload.text, payload.vision, payload.translation, payload.ocr, payload.search]) requireVerificationLocalService(config);
-        for (const profiles of Object.values(payload.serviceProfiles || {})) for (const config of Object.values(profiles || {})) requireVerificationLocalService(config);
-      }
-      let previous;
-      const persistSettings = async () => { previous=settings; settings=await store.saveSettings(payload); return settings; };
-      if (shortcuts && payload.prefs?.shortcuts !== undefined) await shortcuts.apply(payload.prefs.shortcuts, persistSettings);
-      else if (shortcuts) await shortcuts.save(persistSettings);
-      else await persistSettings();
-      if (previous.prefs.launchAtLogin !== settings.prefs.launchAtLogin) {
-        try { await syncLoginItem({ enabled: settings.prefs.launchAtLogin }); }
-        catch (error) {
-          const rollback = Object.fromEntries(Object.keys(payload.prefs || {}).map(key => [key, previous.prefs[key]]));
-          settings = await store.saveSettings({ prefs: rollback });
-          throw error;
-        }
-      }
-      updateCheck?.setAutomatic(settings.prefs.updateCheckEnabled);
-      if (previous.prefs.showOrb !== settings.prefs.showOrb) desktop.setOrb(!verificationDirectory && settings.prefs.showOrb!==false);
-      desktop.setOrbPreferences(settings.prefs);
-      if (previous.prefs.selectionEnabled !== settings.prefs.selectionEnabled) desktop.startSelection(!verificationDirectory && settings.prefs.selectionEnabled!==false);
-      if (JSON.stringify(previous.prefs.appearance) !== JSON.stringify(settings.prefs.appearance)) desktop.setAppearance(settings.prefs.appearance);
-      // 外观编辑会连续预览与保存，保存后留在当前页面以便继续调整。
-      if (payload.autosave !== true && (payload.text !== undefined || payload.vision !== undefined || payload.translation !== undefined || payload.ocr !== undefined || payload.search !== undefined || (payload.prefs?.appearance === undefined && payload.prefs?.shortcuts === undefined && payload.prefs?.pinSound === undefined))) view=settingsReturn;
-      result = settings;
-      break;
-    }
-    case 'reset-general-settings': {
-      // 先排空旧尺寸写入，防止迟到的窗口保存覆盖本次默认尺寸。
-      if (await desktop.flushWindowState() === false) throw new Error('窗口设置尚未保存，请重试恢复常规设置。');
-      const geometry = { ...settings.prefs.windowGeometry, sizes: defaultWindowGeometry().sizes };
-      await handle('save-settings', { prefs: { ...generalSettingsDefaults(), windowGeometry: geometry }, autosave: true });
-      wide = desktop.restoreWindowState(geometry);
-      if (await desktop.flushWindowState() === false) throw new Error('常规选项已恢复，但窗口状态暂未写入磁盘，请重试。');
-      result = settings;
-      break;
-    }
-    case 'fetch-models': {
-      if (!['text', 'vision', 'translation', 'ocr'].includes(payload.kind)) throw new Error('模型类型无效。');
-      const input = payload.config || {};
-      const configs = await store.getSettings({ serviceSecrets: { [payload.kind]: serviceSecretSelection(input) } });
-      const providerId = input.providerId || configs[payload.kind]?.providerId;
-      if (payload.kind === 'ocr' ? providerId !== 'custom' : !MODEL_PROVIDERS.some(provider => provider.id === providerId)) throw new Error('模型服务无效。');
-      const current = savedModelConfig(configs, payload.kind, input);
-      const baseUrl = input.baseUrl ?? current.baseUrl;
-      if (current.apiKey && !input.apiKey && !input.clearKey && new URL(baseUrl).origin !== new URL(current.baseUrl).origin) throw new Error('服务地址已变更，请重新输入密钥或明确清除已有密钥。');
-      const config = { baseUrl, apiKey: input.clearKey ? '' : input.apiKey || current.apiKey || '' };
-      requireVerificationLocalService(config);
-      return listModels({ config, fetchImpl: (...args) => net.fetch(...args) });
-    }
-    case 'test-provider': {
-      if(!['text','vision','translation','ocr'].includes(payload.kind))throw new Error('模型类型无效。');
-      const requested=payload.config||{};
-      const {source}=resolveProvider({[payload.kind]:requested},payload.kind);
-      const inputDraft = source === payload.kind ? requested : payload.fallbackConfig || undefined;
-      const configs = await store.getSettings({ serviceSecrets: { [source]: serviceSecretSelection(inputDraft) } });
-      if (payload.kind === 'ocr' && (requested.providerId || configs.ocr?.providerId) !== 'custom') throw new Error('请先选择自定义 OCR 模型。');
-      const current = savedModelConfig(configs, source, inputDraft);
-      const input = inputDraft || current;
-      if(current?.apiKey&&!input.apiKey&&!input.clearKey&&new URL(input.baseUrl).origin!==new URL(current.baseUrl).origin)throw new Error('服务地址已变更，请重新输入密钥或明确清除已有密钥。');
-      const config={baseUrl:input.baseUrl,model:input.model,apiKey:input.clearKey?'':input.apiKey||current?.apiKey||''};
-      requireVerificationLocalService(config);
-      const fetchImpl = (...args) => net.fetch(...args);
-      if (payload.kind === 'ocr') {
-        await testOcrModel({ config, fetchImpl });
-        return { message: 'OCR 模型已识别测试图片中的文字。' };
-      }
-      await testProvider({config,vision:payload.kind==='vision',translation:payload.kind==='translation',fetchImpl});
-      return {message:source!==payload.kind?`已使用文字模型完成${payload.kind==='translation'?'翻译':'识图'}测试；实际效果仍需用具体内容体验。`:'测试请求成功；具体模型回答质量仍需用实际内容体验。'};
-    }
-    case 'test-search-provider': {
-      const input=payload.config || {};
-      const configs = await store.getSettings({ serviceSecrets: { search: serviceSecretSelection(input) } });
-      const providerId=input.providerId || configs.search?.providerId;
-      const current=providerId && providerId!==configs.search?.providerId ? configs.serviceProfiles?.search?.[providerId] || {} : configs.search || {};
-      const config={providerId,protocol:providerId==='custom'?(input.protocol ?? current.protocol ?? 'exa'):providerId,
-        baseUrl:input.baseUrl ?? current.baseUrl,apiKey:input.clearKey?'':input.apiKey||current.apiKey||''};
-      if(current.apiKey&&!input.apiKey&&!input.clearKey&&new URL(config.baseUrl).origin!==new URL(current.baseUrl).origin)throw new Error('搜索服务地址已变更，请重新输入密钥或明确清除已有密钥。');
-      requireVerificationLocalService(config);
-      const sources=await searchWeb({config,query:'PickGloss 搜索连接测试',fetchImpl:(...args)=>net.fetch(...args)});
-      return {message:`搜索服务已响应，返回 ${sources.length} 条可用来源。`};
-    }
-    case 'start-capture':
-      if(verificationDirectory)throw new Error('隔离验证模式不会读取实际屏幕。');
-      if (payload.mode !== undefined && !['explain', 'translate'].includes(payload.mode)) throw new Error('截图模式无效。');
-      // 等待此前语言选择落盘；重新框选也直接带入当前选框，避免沿用上次译文的语言。
-      settings = payload.options === undefined ? await store.getSettings()
-        : await store.saveSettings({ prefs: { screenshotTranslation: { ...payload.options, showOriginal: false } } });
-      captureMode = payload.mode ?? settings.prefs.captureDefaultMode ?? 'explain';
-      if (translationJob) { translationJob.abort.abort(); if (translation) translation.status='stopped'; }
-      await desktop.beginCapture({ mode: captureMode });
-      break;
-    case 'capture-ready': {
-      const ready = desktop.captureReady(payload);
-      return ready;
-    }
-    case 'capture-done': {
-      if (payload.mode !== undefined && !['explain', 'translate'].includes(payload.mode)) throw new Error('截图模式无效。');
-      if (payload.mode === 'translate') {
-        const options = translationOptions(payload.options ?? settings.prefs.screenshotTranslation);
-        await desktop.restoreCaptureSource?.(payload.rect);
-        const captured = desktop.finishCaptureWithPlacement(payload.rect, { bindSource: true });
-        startScreenshotTranslation(captured.imageData, captured.placement, options);
-        break;
-      }
-      const imageData=desktop.finishCapture(payload.rect);
-      const s=await createSession({kind:'image',text:'截图讲解',imageData,note:'',source:{app:'屏幕框选',title:'',method:'用户框选'},activeMode:'visual'});
-      cache.set(s.id,s);activeId=s.id;view='preview';rememberHistory(s);desktop.openPanel();
-      if (settings.prefs.captureExplainMode === 'prompt') break;
-      try { await startRequest({id:s.id,mode:'visual'});view='explain'; }
-      catch (error) { view='preview';status.error=error.message || '截图已保留，请检查识图配置后重试。'; }
-      break;
-    }
-    case 'capture-cancel': desktop.cancelCapture();break;
-    case 'retry-translation': {
-      const item = currentTranslation(payload.id);
-      if (payload.pendingOnly !== undefined && typeof payload.pendingOnly !== 'boolean') throw new Error('局部重试参数无效。');
-      const previousResult = payload.pendingOnly === true && item.pendingIds?.length ? item : null;
-      const recognitionMode = previousResult?.fallbackReason === 'manual' ? 'vision' : payload.recognitionMode ?? 'auto';
-      const options = { ...(payload.options ?? item.options) };
-      if (item.overlayAvailable === false || item.sourceInvalid) options.displayMode = settings.prefs.screenshotTranslation.displayMode;
-      startScreenshotTranslation(item.imageData, item.placement, options, recognitionMode, previousResult);
-      break;
-    }
-    case 'set-translation-preferences': {
-      const options = payload.options;
-      if (!options || typeof options !== 'object' || Array.isArray(options) ||
-          Object.keys(options).some(key => !['sourceLanguage', 'targetLanguage', 'translationMode', 'searchEnabled', 'searchScope'].includes(key))) throw new Error('截图翻译设置无效。');
-      settings = await store.saveSettings({ prefs: { screenshotTranslation: { ...options, showOriginal: false } } });
-      break;
-    }
-    case 'pin-translation-controls': {
-      const item = currentTranslation(payload.id);
-      if (typeof payload.pinned !== 'boolean') throw new Error('翻译菜单置顶状态无效。');
-      desktop.setTranslationControlsPinned(payload.pinned);
-      item.controlsPinned = payload.pinned;
-      break;
-    }
-    case 'set-translation-options': {
-      const item = currentTranslation(payload.id), options = translationOptions({ ...item.options, ...payload.options });
-      if (item.sourceInvalid && options.displayMode === 'overlay') throw new Error('来源窗口或位置已变化，请重新框选后覆盖译文。');
-      if (item.overlayAvailable === false && options.displayMode === 'overlay') throw new Error('当前识别结果没有文字位置，请查看对照翻译。');
-      if (options.displayMode === 'compare') options.showOriginal = false;
-      if (['sourceLanguage', 'targetLanguage', 'translationMode', 'searchEnabled', 'searchScope'].some(key => options[key] !== item.options[key])) throw new Error('修改翻译设置后请重新翻译。');
-      // 显示切换不覆盖下拉框刚保存的语言，也不保存临时的原图状态。
-      settings = await store.saveSettings({ prefs: { screenshotTranslation: { displayMode: options.displayMode, showOriginal: false } } });
-      currentTranslation(payload.id);
-      item.options = options; layoutTranslation(item, { activate: true });
-      break;
-    }
-    case 'translation-content-height': {
-      const item = translation && payload?.id === translation.id ? translation : null;
-      if (!item) return null;
-      const contentHeight = payload?.contentHeight;
-      if (typeof contentHeight !== 'number' || !Number.isFinite(contentHeight) || contentHeight < 80 || contentHeight > 1_000_000) {
-        throw new Error('截图翻译内容高度无效。');
-      }
-      if (item.options.displayMode !== 'compare') return null;
-      item.contentHeight = contentHeight;
-      const bounds = desktop.resizeTranslationHeight(item.placement, contentHeight);
-      if (bounds) item.layout = { ...item.layout, controlBounds: bounds, controls: { ...item.layout.controls, width: bounds.width, height: bounds.height } };
-      // 专用测量反馈只调整临时窗口，不重播状态，以免打断展开来源或滚动位置。
-      return null;
-    }
-    case 'preview-translation-original': {
-      const item = currentTranslation(payload.id);
-      if (typeof payload.visible !== 'boolean') throw new Error('原图预览状态无效。');
-      item.options = { ...item.options, showOriginal: item.options.displayMode === 'overlay' && payload.visible };
-      break;
-    }
-    case 'copy-translation': {
-      const item = currentTranslation(payload.id);
-      if (!['complete', 'partial'].includes(item.status)) throw new Error('翻译尚未完成。');
-      clipboard.writeText(item.blocks.map(block => {
-        const translated = block.status === 'failed' ? `〔翻译失败〕${block.text}` : block.translation;
-        return payload.includeOriginal ? `${block.text}\n${translated}` : translated;
-      }).join('\n\n'));
-      return null;
-    }
-    case 'translation-source-invalid':
-      if (translation && payload.placement === translation.placement) {
-        translation.sourceInvalid = true;
-        translation.placement.sourceInvalid = true;
-        translation.sourceWarning = payload.reason === 'moved' ? '来源窗口已移动，请重新框选以覆盖译文。'
-          : payload.reason === 'context-invalid' ? '原页面已变化或无法确认，已改为对照显示；请重新框选后覆盖。'
-          : '来源窗口跟踪已中断，已改为对照显示；重启应用后可恢复覆盖。';
-        translation.options = { ...translation.options, displayMode: 'compare', showOriginal: false };
-        layoutTranslation(translation);
-      }
-      break;
-    case 'translation-source-closed':
-      if (translation && payload.placement === translation.placement) {
-        translationJob?.abort.abort(); translation = null; desktop.hideTranslation();
-      }
-      break;
-    case 'close-translation':
-      currentTranslation(payload.id);translationJob?.abort.abort();translation=null;desktop.hideTranslation();break;
-    case 'selection-open': await desktop.acceptSelection();break;
-    case 'navigate':
-      if(!['paste','explain','preview','context','settings','history'].includes(payload.view))throw new Error('页面不存在。');
-      if(payload.view==='history'){historyOpenId++;invalidateHistory();}view=payload.view;desktop.openPanel();break;
-    case 'pin': {
-      const next=!!payload.pinned;
-      if(next!==pinned){pinned=next;desktop.setPinned(pinned);pinFeedback={id:randomUUID(),enabled:pinned};}
-      break;
-    }
-    case 'wide': wide=!!payload.wide;desktop.setWide(wide);break;
-    case 'orb-drag': return desktop.dragOrb(payload);
-    case 'orb-hover': return desktop.hoverOrb(payload.active);
-    case 'panel-resize': return desktop.resizePanel(payload);
-    case 'reset-window-size': wide=desktop.resetPanelSize();break;
-    case 'show-orb': if(verificationDirectory)throw new Error('隔离验证模式不会显示悬浮球。');await store.saveSettings({prefs:{showOrb:!!payload.visible}});settings=await store.getSettings();desktop.setOrb(settings.prefs.showOrb);break;
-    case 'toggle-selection': if(verificationDirectory)throw new Error('隔离验证模式不会开启划词入口。');await store.saveSettings({prefs:{selectionEnabled:settings.prefs.selectionEnabled===false}});settings=await store.getSettings();desktop.startSelection(settings.prefs.selectionEnabled!==false);break;
-    case 'close': desktop.hidePanel();break;
-    case 'menu': desktop.menu(payload);break;
-    case 'quit': await quit();break;
-    default: throw new Error('不支持此操作。');
+  return actionRegistry.invoke(action, payload);
+}
+
+async function handle(action, payload = {}) {
+  const result = await dispatch(action, payload);
+  if (!QUIET_ACTIONS.has(action)) {
+    if(action!=='menu')desktop.closeMenu?.();
+    await emit();
   }
-  if(action!=='menu')desktop.closeMenu?.();
-  await emit();return result;
+  return result === undefined ? null : result;
 }
 
 async function acceptCapturedSelection(data) {

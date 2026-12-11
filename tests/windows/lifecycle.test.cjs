@@ -94,7 +94,7 @@ function desktopHarness({ loading = false, animate = false, blurOnHide = false, 
           dispose() { ready = false; win.backdropEnabled = false; } };
         return frame;
       },
-    } : name === './screen-capture.cjs' ? { createScreenCapture: () => null } : name.startsWith('./') ? require(path.resolve(path.dirname(target), name)) : require(name),
+    } : name === './screen-capture.cjs' ? { createScreenCapture: () => null } : name.startsWith('.') ? require(path.resolve(path.dirname(target), name)) : require(name),
     process: { pid: 1, platform: 'win32' }, Date: { now: time.now }, AbortController,
     ...time, clearInterval() {}, setInterval() {},
   });
@@ -151,6 +151,21 @@ test('悬浮球只获得最新会话入口权限，不接受任意会话、设�
   assert.equal(desktop.authorize(event, 'open-latest-session'), true);
   assert.equal(desktop.authorize(event, 'orb-activate'), true);
   for (const action of ['open-session','save-settings','wide','set-draft']) assert.equal(desktop.authorize(event, action), false);
+});
+
+test('七个窗口的动作授权矩阵与动作目录改造前的快照逐格一致', () => {
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, '../fixtures/action-surface-matrix.json'), 'utf8'));
+  const { desktop, made } = desktopHarness();
+  desktop.openPanel(); desktop.setOrb(true); desktop.startSelection(true); desktop.menu(); desktop.prepareCapture();
+  const placement = { region: { x: 100, y: 100, width: 200, height: 100 }, displayBounds: { x: 0, y: 0, width: 1440, height: 900 } };
+  desktop.showTranslation(placement, 'overlay');
+  for (const surface of fixture.surfaces) {
+    const win = made.find(value => value.kind === surface);
+    assert.ok(win, `${surface} 窗口应已创建`);
+    const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+    const allowed = new Set(fixture.matrix[surface]);
+    for (const action of fixture.actions) assert.equal(desktop.authorize(event, action), allowed.has(action), `${surface} × ${action}`);
+  }
 });
 
 test('解包路径经规范化后，窗口使用同一个入口加载与授权', () => {
@@ -1603,7 +1618,7 @@ function mainHarness() {
   const context = {
     require: name => name === 'electron' ? electron : name === './core/store.cjs' ? { createStore: () => store } :
       name === './core/distribution.cjs' ? require('../../src/core/distribution.cjs') :
-      name === './windows/desktop.cjs' ? { createDesktop: () => desktop } : name === './core/shortcuts.cjs' ? require('../../src/core/shortcuts.cjs') : name === './core/history.cjs' ? require('../../src/core/history.cjs') : name.startsWith('./') ? {} : require(name),
+      name === './windows/desktop.cjs' ? { createDesktop: () => desktop } : name === './core/shortcuts.cjs' ? require('../../src/core/shortcuts.cjs') : name === './core/history.cjs' ? require('../../src/core/history.cjs') : name === './core/action-catalog.cjs' ? require('../../src/core/action-catalog.cjs') : name.startsWith('./') ? {} : require(name),
     process: { argv: [], env: {}, pid: 1, platform: 'win32' }, ...time, structuredClone,
     auditStore: store, auditDesktop: desktop, auditSettings: persistedSettings,
   };
