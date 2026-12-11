@@ -20,7 +20,7 @@ function harness(configs) {
     requests.push({url,headers:options.headers,body:JSON.parse(options.body)});
     return Response.json({choices:[{message:{content:'本机测试响应'}}]});
   }}};
-  const context = {require:name=>name==='electron'?electron:name==='./core/provider.cjs'?provider:name.startsWith('./')?{}:require(name),
+  const context = {require:name=>name==='electron'?electron:name==='./core/provider.cjs'?provider:name==='./core/action-catalog.cjs'?require('../../src/core/action-catalog.cjs'):name.startsWith('./')?{}:require(name),
     process:{argv:[],env:{},pid:1},URL,AbortController,structuredClone,setTimeout:()=>1,clearTimeout() {},testStore:store,testDesktop:desktop,
     testSession:{id:'测试截图',kind:'image',activeMode:'visual',imageData,note:'解释图中内容',threads:Object.fromEntries(['context','independent','visual'].map(mode=>[mode,{messages:[],draft:''}]))}};
   vm.createContext(context);

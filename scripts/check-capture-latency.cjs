@@ -56,7 +56,7 @@ async function structuralProbe() {
     desktopCapturer: { async getSources(request) { requests.push(request); events.push({ stage: '取图替身', at: now }); return [{ display_id: String(display.id), thumbnail: image }]; } } };
   const loaded = { exports: {} };
   vm.runInNewContext(source, { module: loaded, exports: loaded.exports, __dirname: path.dirname(sourcePath),
-    require: name => name === 'electron' ? electron : name === './screen-capture.cjs' ? { createScreenCapture: () => null } : name.startsWith('./') ? require(path.join(path.dirname(sourcePath), name)) : require(name),
+    require: name => name === 'electron' ? electron : name === './screen-capture.cjs' ? { createScreenCapture: () => null } : name.startsWith('.') ? require(path.join(path.dirname(sourcePath), name)) : require(name),
     process: { platform: 'win32', pid: 0 }, Date,
     setTimeout(callback, delay = 0) {
       events.push({ stage: '定时等待', at: now, delay });

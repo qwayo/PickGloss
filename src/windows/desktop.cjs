@@ -20,6 +20,7 @@ const { sourceForRegion } = require('./translation-source.cjs');
 const { createTranslationTracker } = require('./translation-tracker.cjs');
 const { createOrbController } = require('./orb-controller.cjs');
 const { panelResizeBounds, validResizePayload } = require('./panel-resize.cjs');
+const { can } = require('../core/action-catalog.cjs');
 
 const PANEL_MOTION_DURATION = 260;
 const PANEL_MOTION_FRAME = 16;
@@ -1027,13 +1028,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
   }
 
   function authorize(event, action) {
-    const kind=surfaceFor(event);
-    if (!kind) return false;
-    if(kind==='panel') return !['capture-done','capture-cancel','capture-ready','selection-open','orb-drag','orb-hover','menu-ready','menu-close','translation-content-height','translation-source-invalid','translation-source-closed','pin-translation-controls'].includes(action);
-    if(kind==='translation') return ['bootstrap','close-translation','retry-translation','set-translation-options','set-translation-preferences','copy-translation','preview-translation-original','translation-content-height','pin-translation-controls','start-capture','open-settings','open-link'].includes(action);
-    if(kind==='translation-overlay') return action==='bootstrap';
-    if(kind==='orb' && action==='orb-activate') return true;
-    return ({orb:['bootstrap','menu','orb-drag','orb-hover','open-latest-session'], menu:['bootstrap','menu-ready','menu-close','navigate','pin','wide','open-history','open-settings','open-appearance','open-shortcuts','shortcut-command','show-orb','toggle-selection','start-capture','quit'], selection:['bootstrap','selection-open'],capture:['bootstrap','capture-ready','capture-done','capture-cancel','set-translation-preferences']}[kind]||[]).includes(action);
+    return can(surfaceFor(event), action);
   }
 
   return { initTray, openPanel, startSelection, startContextSelection(sessionId) {

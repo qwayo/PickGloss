@@ -94,7 +94,7 @@ function desktopHarness({ loading = false, animate = false, blurOnHide = false, 
           dispose() { ready = false; win.backdropEnabled = false; } };
         return frame;
       },
-    } : name === './screen-capture.cjs' ? { createScreenCapture: () => null } : name.startsWith('./') ? require(path.resolve(path.dirname(target), name)) : require(name),
+    } : name === './screen-capture.cjs' ? { createScreenCapture: () => null } : name.startsWith('.') ? require(path.resolve(path.dirname(target), name)) : require(name),
     process: { pid: 1, platform: 'win32' }, Date: { now: time.now }, AbortController,
     ...time, clearInterval() {}, setInterval() {},
   });
@@ -1618,7 +1618,7 @@ function mainHarness() {
   const context = {
     require: name => name === 'electron' ? electron : name === './core/store.cjs' ? { createStore: () => store } :
       name === './core/distribution.cjs' ? require('../../src/core/distribution.cjs') :
-      name === './windows/desktop.cjs' ? { createDesktop: () => desktop } : name === './core/shortcuts.cjs' ? require('../../src/core/shortcuts.cjs') : name === './core/history.cjs' ? require('../../src/core/history.cjs') : name.startsWith('./') ? {} : require(name),
+      name === './windows/desktop.cjs' ? { createDesktop: () => desktop } : name === './core/shortcuts.cjs' ? require('../../src/core/shortcuts.cjs') : name === './core/history.cjs' ? require('../../src/core/history.cjs') : name === './core/action-catalog.cjs' ? require('../../src/core/action-catalog.cjs') : name.startsWith('./') ? {} : require(name),
     process: { argv: [], env: {}, pid: 1, platform: 'win32' }, ...time, structuredClone,
     auditStore: store, auditDesktop: desktop, auditSettings: persistedSettings,
   };

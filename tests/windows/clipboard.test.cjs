@@ -13,7 +13,7 @@ function harness() {
     context: { messages: [{ id: '回答A', role: 'assistant', status: 'stopped', content: '## 标题\r\n\r\n**粗体** 和 `代码`\n\n```js\nconst x = 1;\n```\n' }, { id: '问题A', role: 'user', content: '问题' }] },
     independent: { messages: [{ id: '回答B', role: 'assistant', status: 'streaming', content: '- 独立释义\n- 部分回答 **' }, { id: '空回答', role: 'assistant', content: '' }] },
   } };
-  const context = { require: name => name === 'electron' ? electron : name.startsWith('./') ? {} : require(name), process: { argv: [], env: {}, pid: 1 }, URL, setTimeout, clearTimeout, selected };
+  const context = { require: name => name === 'electron' ? electron : name === './core/action-catalog.cjs' ? require('../../src/core/action-catalog.cjs') : name.startsWith('./') ? {} : require(name), process: { argv: [], env: {}, pid: 1 }, URL, setTimeout, clearTimeout, selected };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/main.cjs'), 'utf8') + '\ncache.set(selected.id,selected); globalThis.handle = handle;', context);
   return { handle: context.handle, writes, opened, selected };
