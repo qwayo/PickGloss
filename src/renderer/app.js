@@ -749,7 +749,7 @@ function updateStreamingText(previous, next) {
     const current = active?.threads?.[currentMode];
     if (!active || active.id !== next.session?.id || active.activeMode !== next.session?.activeMode || current?.status !== 'streaming') return null;
     // 历史列表和会话落盘时间不影响当前解释面板，也不应打断点击。
-    return { ...value, history: null, session: { ...active, updatedAt: null, threads: { ...active.threads, [currentMode]: {
+    return { ...value, history: null, session: { ...active, updatedAt: null, lastActivityAt: null, threads: { ...active.threads, [currentMode]: {
       ...current, messages: current.messages.map(message => message.role === 'assistant' && message.status === 'streaming' ? { ...message, content: null } : message),
     } } } };
   }
@@ -2511,10 +2511,14 @@ document.addEventListener('pointerdown', event => {
   if (control && (control.closest('.message.assistant') || control.title === '停止' || control.title === '停止回答')) pressedAnswerControl = control;
 });
 function finishAnswerPointer() {
+  const control = pressedAnswerControl;
   pressedAnswerControl = null;
   if (deferredAnswerUpdate) {
     deferredAnswerUpdate = false;
-    setTimeout(() => render(), 0);
+    // 等待 click 结束。若它已触发重绘，旧控件的补绘不能再替换新会话的输入框。
+    setTimeout(() => {
+      if (control?.isConnected && !updateStreamingText(state, state)) render();
+    }, 0);
   }
 }
 document.addEventListener('pointerup', finishAnswerPointer);
@@ -2568,6 +2572,12 @@ window.addEventListener('pagehide', () => {
   if (typeof unsubscribeQuit === 'function') unsubscribeQuit();
 });
 
+function showStateFailure(error) {
+  state = null;
+  root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, 'PickGloss暂时无法打开'), el('p', { role: 'alert' }, error || '没有取得应用状态。'), button('重试', bootstrap, { class: 'primary' })));
+  root.setAttribute('aria-busy', 'false');
+}
+
 async function bootstrap() {
   if (!window.pickgloss?.invoke || !window.pickgloss?.onState) {
     root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, '无法连接PickGloss'), el('p', {}, '请从桌面应用打开此窗口。')));
@@ -2576,14 +2586,12 @@ async function bootstrap() {
   }
   if (typeof unsubscribe === 'function') unsubscribe();
   if (typeof unsubscribeQuit === 'function') unsubscribeQuit();
-  stateReceiver = createStateReceiver({ apply: receive, bootstrap: payload => call('bootstrap', payload, { render: false }) });
+  stateReceiver = createStateReceiver({ apply: receive, current: () => state, unavailable: showStateFailure,
+    bootstrap: payload => call('bootstrap', payload, { render: false }) });
   unsubscribe = window.pickgloss.onState(stateReceiver.receive);
   unsubscribeQuit = window.pickgloss.onBeforeQuit?.(options => flushDraft(options));
   const result = await stateReceiver.refresh({ subscribed: true });
-  if ((!result.ok || !result.value) && !state) {
-    root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, 'PickGloss暂时无法打开'), el('p', { role: 'alert' }, result.error || '没有取得应用状态。'), button('重试', bootstrap, { class: 'primary' })));
-    root.setAttribute('aria-busy', 'false');
-  }
+  if ((!result.ok || !result.value) && !state) showStateFailure(result.error);
 }
 
 void bootstrap();

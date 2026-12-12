@@ -101,9 +101,12 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
     return deliverState(kind, win, current, { bootstrap: true, subscribed });
   }
 
-  function broadcast(state) {
+  function broadcast(state, changedReply) {
     const current = rememberState(state);
-    for (const [kind, win] of windows) if (!win.isDestroyed() && !win.webContents.isLoading()) deliverState(kind, win, current);
+    if (state.stateRevision !== current.stateRevision) changedReply = null;
+    for (const [kind, win] of windows) if (!win.isDestroyed() && !win.webContents.isLoading()) {
+      deliverState(kind, win, current, { changedReply });
+    }
   }
 
   function setWindowBounds(win, bounds) {

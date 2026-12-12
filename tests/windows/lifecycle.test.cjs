@@ -271,6 +271,21 @@ for (const first of ['订阅', '加载完成']) test(`${first}先到时首张图
   assert.equal(desktop.stateFor(event, state).session.imageData, '原图');
 });
 
+test('启动回执的置顶反馈基准不进入普通广播，过期启动回执也不会重放新的置顶声音', () => {
+  const { desktop, made } = desktopHarness({ loading: true });
+  desktop.openPanel();
+  const win = made[0], sender = win.webContents, event = { sender, senderFrame: sender.mainFrame };
+  const boot = { stateRevision: 1, view: 'paste', pinFeedback: null, pinFeedbackBaseline: '已通知' };
+  assert.equal(desktop.stateFor(event, boot, { subscribed: true }).pinFeedbackBaseline, '已通知');
+  win.loading = false; sender.emit('did-finish-load');
+  assert.equal(Object.hasOwn(win.messages.at(-1)[1], 'pinFeedbackBaseline'), false);
+  desktop.broadcast({ stateRevision: 2, view: 'paste', pinFeedback: { id: '新置顶', enabled: true } });
+  assert.equal(win.messages.at(-1)[1].pinFeedback.id, '新置顶');
+  const resumed = desktop.stateFor(event, boot);
+  assert.equal(resumed.pinFeedback, null);
+  assert.equal(resumed.pinFeedbackBaseline, '新置顶');
+});
+
 test('较晚返回的启动快照不能盖住补充上下文结束后的普通划词入口', async () => {
   const { desktop, made, worker, commands } = desktopHarness();
   desktop.startSelection(true); desktop.openPanel();
@@ -293,6 +308,44 @@ test('较晚返回的启动快照不能盖住补充上下文结束后的普通�
   receiver.receive(next); receiver.receive(initial);
   assert.equal(applied.length, 1);
   assert.equal(applied[0].contextSelectionPrompt, false);
+});
+
+test('正文帧只跟随已交付给面板的当前回答，混合状态、切页、重载、换图和停止都会回到完整投送', () => {
+  const { desktop, made } = desktopHarness();
+  desktop.openPanel(); desktop.setOrb(true);
+  const [panel, orb] = made;
+  const reply = { id: '回答', role: 'assistant', status: 'streaming', content: '首段' };
+  const thread = { status: 'streaming', messages: [reply] };
+  const session = { id: '甲', activeMode: 'visual', imageData: '图一', threads: { visual: thread } };
+  const state = { view: 'explain', session, settings: { prefs: {} }, status: {} };
+  const send = changed => { desktop.broadcast(state, changed); return panel.messages.at(-1)[1]; };
+  const first = send(reply);
+  assert.equal(first.session.imageData, '图一');
+  reply.content += '第二段';
+  const second = send(reply);
+  assert.deepEqual(Object.keys(second).sort(), ['answer', 'snapshotId']);
+  assert.equal(second.answer.base, first.snapshotId);
+  assert.equal(second.answer.content, '首段第二段');
+  assert.equal(second.answer.messageId, reply.id);
+  assert.equal(orb.messages.length, 1);
+  assert.equal(send(reply).answer.base, first.snapshotId);
+  state.pinned = true;
+  const mixed = send();
+  assert.equal(mixed.pinned, true);
+  assert.equal(send(reply).answer.base, mixed.snapshotId);
+  state.view = 'history'; assert.equal(send(reply).view, 'history');
+  state.view = 'explain'; assert.equal(send(reply).session.imageData, '图一');
+  session.imageData = '图二'; assert.equal(send(reply).session.imageData, '图二');
+  panel.webContents.emit('did-start-navigation');
+  assert.equal(send(reply).session.imageData, '图二');
+  const sender = panel.webContents;
+  desktop.stateFor({ sender, senderFrame: sender.mainFrame }, state);
+  assert.equal(send(reply).session.id, '甲', '显式启动回执不能成为后续正文的推送基线');
+  const other = { ...reply, id: '另一条回答' };
+  thread.messages = [other];
+  assert.equal(send(reply).session.threads.visual.messages[0].id, other.id);
+  other.status = thread.status = 'stopped';
+  assert.equal(send(other).session.threads.visual.status, 'stopped');
 });
 
 test('静态覆盖译文和控制窗不随解释重发，译文进度、预览、布局、主题与关闭仍送达', () => {

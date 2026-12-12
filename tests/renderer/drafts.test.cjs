@@ -49,6 +49,9 @@ function renderer(invoke = async () => ({ ok: true })) {
     globalThis.audit = {receive, rememberDraft, scheduleDraft, flushDraft, sendQuestion,
       openSettings, previewView, explainView, footer, bootstrap, hasProvider, effectiveProvider, statusErrorKey, getSettingsSection: () => settingsSection, setState: value => state = value};
     globalThis.audit.draftValue = draftValue;
+    globalThis.audit.releaseControl = control => {
+      pressedAnswerControl = control; deferredAnswerUpdate = true; finishAnswerPointer();
+    };
   `, Object.assign(context, { testFields: fields, testRenders: renders }));
   return { ...context.audit, calls, fields, renders, fireTimer() { const fn = timer; timer = null; fn?.(); }, quit: () => beforeQuit() };
 }
@@ -62,6 +65,20 @@ function state(id, view = 'explain', kind = 'text') {
 }
 
 function input(id, value, mode = 'context') { return { dataset: { session: id, mode }, value }; }
+
+test('停止按钮已随点击重绘时，迟到的流式补绘不替换新会话输入框', () => {
+  const ui = renderer();
+  ui.setState(state('会话A'));
+  const control = { isConnected: true };
+  ui.releaseControl(control);
+  control.isConnected = false;
+  ui.setState(state('会话B'));
+  ui.fireTimer();
+  assert.equal(ui.renders.length, 0);
+  ui.releaseControl({ isConnected: true });
+  ui.fireTimer();
+  assert.equal(ui.renders.length, 1, '仍然连在页面上的控件会补绘');
+});
 
 test('从历史页重载后再次进入同一设置分类，使用主进程指定的分类', () => {
   const ui = renderer();

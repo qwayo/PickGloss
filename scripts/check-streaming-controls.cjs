@@ -11,6 +11,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 app.setPath('userData', path.join(os.tmpdir(), `pickgloss-stream-controls-${process.pid}`));
 const rootArg = process.argv.indexOf('--app-root');
 const sourceRoot = rootArg < 0 ? path.join(__dirname, '..') : path.resolve(process.argv[rootArg + 1]);
+const deliveryFile = path.join(sourceRoot, 'src/windows/surface-state.cjs');
 const outputArg = process.argv.indexOf('--output-dir');
 const outputRoot = outputArg < 0 ? path.join(__dirname, '../build') : path.resolve(process.argv[outputArg + 1]);
 const initial = () => ({
@@ -19,14 +20,20 @@ const initial = () => ({
     threads: { context: { status: 'streaming', messages: [{ id: '测试回答', role: 'assistant', content: '已经生成的片段。', status: 'streaming' }], draft: '' }, independent: { messages: [], draft: '' } } },
 });
 let current, win;
+// 指定旧发行包复查时仍可走当时的完整状态协议。本工作树缺少正式投送模块应直接失败。
+const delivery = rootArg >= 0 && !require('node:fs').existsSync(deliveryFile) ? null : require(deliveryFile).createSurfaceDelivery();
+const target = { send: (_channel, value) => win.webContents.send('test:state', value) };
 const calls = [], report = [];
 ipcMain.handle('test:invoke', (_, action, payload) => {
   calls.push({ action, payload });
   return { ok: true, value: action === 'bootstrap' ? current : undefined };
 });
-async function push() {
+async function push(changedReply) {
   const seen = new Promise(resolve => ipcMain.once('test:state-seen', resolve));
-  win.webContents.send('test:state', current);
+  if (delivery) {
+    const packet = delivery.deliver('panel', target, current, {}, { changedReply });
+    assert.equal(Boolean(packet.answer), Boolean(changedReply), '只有同一回答的纯正文更新发送累计内容');
+  } else win.webContents.send('test:state', current);
   await seen;
 }
 async function input(type, x, y) {
@@ -46,7 +53,7 @@ app.whenReady().then(async () => {
       webPreferences: { preload: path.join(__dirname, '../tests/renderer/streaming.preload.cjs'), contextIsolation: true, sandbox: true, backgroundThrottling: false } });
     for (const mode of ['context', 'independent', 'visual']) {
       const label = '停止回答';
-      current = initial(); calls.length = 0;
+      current = initial(); calls.length = 0; delivery?.reset(target);
       const active = current.session;
       active.activeMode = mode;
       active.kind = mode === 'visual' ? 'image' : 'text';
@@ -75,7 +82,7 @@ app.whenReady().then(async () => {
       await push();
       assert.equal(await win.webContents.executeJavaScript(progressCheck), true, '空片段增量不能重新生成重复的纯文字占位');
       current.session.threads[mode].messages[0].content='开始生成的内容。';
-      await push();
+      await push(current.session.threads[mode].messages[0]);
       assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('.stream-status,.stream-dot').length`), 0, '首段回答出现后立即移除正在解释和呼吸圆点');
       assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('.answer-actions').length`), 0, '首段出现后仍隐藏复制和重新解释');
       current.session.source={app:'隔离来源'};
@@ -88,8 +95,9 @@ app.whenReady().then(async () => {
       if (!process.argv.includes('--no-stream')) {
         current.session.threads[mode].messages[0].content += '新的流式片段。';
         current.session.updatedAt = '2026-10-16T00:00:01.000Z';
+        if (delivery) current.session.lastActivityAt = '2026-10-16T00:00:00.800Z';
         current.history = [{ id: active.id, updatedAt: '2026-10-16T00:00:01.000Z' }];
-        await push();
+        await push(current.session.threads[mode].messages[0]);
       }
       assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('.stream-status,.stream-dot').length`), 0, '继续输出内容时不再显示正在解释');
       assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('.answer-actions').length`), 0, '继续输出时也不提前显示复制和重新解释');
@@ -114,16 +122,20 @@ app.whenReady().then(async () => {
       await win.webContents.executeJavaScript(`document.querySelector('.answer-actions [title="重新解释"]').click()`);
       for (let attempt=0;attempt<100&&!calls.some(c=>c.action==='start-explanation');attempt++) await delay(10);
       assert.deepEqual(calls.filter(c=>c.action==='start-explanation').map(c=>c.payload), [{id:active.id,mode}], '重新解释图标调用当前会话与模式');
+      // 主进程收到请求后，渲染器还要处理回执并解除按钮锁，等本轮重绘完成再检查下一次焦点。
+      const ready = () => win.webContents.executeJavaScript(`document.querySelector('.restart-answer')?.disabled === false`);
+      for (let attempt = 0; attempt < 100 && !await ready(); attempt++) await delay(10);
+      assert.ok(await ready(), '重新解释回执后按钮应解除锁定');
     }
     // 长回答增量保持输入节点与滚动位置；模式或完成状态变化不能被误当成文字增量。
     current = initial(); await push();
-    await win.webContents.executeJavaScript(`window.testComposer = document.querySelector('[data-field="question"]'); window.testComposer.focus();`);
+    assert.ok(await win.webContents.executeJavaScript(`window.testComposer = document.querySelector('[data-field="question"]'); window.testComposer.focus(); document.activeElement === window.testComposer`), '发送长回答前输入框应获得焦点');
     current.session.threads.context.messages[0].content += '\n较长的流式片段。'.repeat(100);
-    await push();
+    await push(current.session.threads.context.messages[0]);
     assert.equal(await win.webContents.executeJavaScript(`document.activeElement === window.testComposer && window.testComposer.isConnected`), true, '流式文字更新不能使输入框失焦');
     await win.webContents.executeJavaScript(`document.querySelector('[data-scroll="body"]').scrollTop = 0`);
     current.session.threads.context.messages[0].content += '\n继续生成。';
-    await push();
+    await push(current.session.threads.context.messages[0]);
     assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-scroll="body"]').scrollTop`), 0, '阅读前文时不应强行滚到底部');
     current.session.activeMode = 'independent'; await push();
     assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-field="question"]').dataset.mode`), 'independent', '切换模式应完整更新输入框归属');
