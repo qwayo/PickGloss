@@ -271,19 +271,29 @@ for (const first of ['订阅', '加载完成']) test(`${first}先到时首张图
   assert.equal(desktop.stateFor(event, state).session.imageData, '原图');
 });
 
-test('启动回执的置顶反馈基准不进入普通广播，过期启动回执也不会重放新的置顶声音', () => {
+test('复用启动快照时带上已有置顶编号，后续广播不延续该编号', () => {
   const { desktop, made } = desktopHarness({ loading: true });
   desktop.openPanel();
   const win = made[0], sender = win.webContents, event = { sender, senderFrame: sender.mainFrame };
   const boot = { stateRevision: 1, view: 'paste', pinFeedback: null, pinFeedbackBaseline: '已通知' };
   assert.equal(desktop.stateFor(event, boot, { subscribed: true }).pinFeedbackBaseline, '已通知');
   win.loading = false; sender.emit('did-finish-load');
-  assert.equal(Object.hasOwn(win.messages.at(-1)[1], 'pinFeedbackBaseline'), false);
+  assert.equal(win.messages.at(-1)[1].pinFeedbackBaseline, '已通知');
   desktop.broadcast({ stateRevision: 2, view: 'paste', pinFeedback: { id: '新置顶', enabled: true } });
+  assert.equal(Object.hasOwn(win.messages.at(-1)[1], 'pinFeedbackBaseline'), false);
   assert.equal(win.messages.at(-1)[1].pinFeedback.id, '新置顶');
   const resumed = desktop.stateFor(event, boot);
   assert.equal(resumed.pinFeedback, null);
   assert.equal(resumed.pinFeedbackBaseline, '新置顶');
+});
+
+test('没有置顶事件时复用启动快照不向普通推送添加空基准', () => {
+  const { desktop, made } = desktopHarness({ loading: true });
+  desktop.openPanel();
+  const win = made[0], sender = win.webContents;
+  desktop.stateFor({ sender, senderFrame: sender.mainFrame }, { view: 'paste', pinFeedback: null, pinFeedbackBaseline: null });
+  win.loading = false; sender.emit('did-finish-load');
+  assert.equal(Object.hasOwn(win.messages.at(-1)[1], 'pinFeedbackBaseline'), false);
 });
 
 test('较晚返回的启动快照不能盖住补充上下文结束后的普通划词入口', async () => {

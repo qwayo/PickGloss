@@ -7,6 +7,8 @@ function project(kind, state, local) {
   if (kind === 'panel') {
     const { stateRevision, pinFeedbackBaseline, translationLanguages, captureMode, serviceCatalog, settingsFilePath, ...other } = state;
     const result = { ...other, history: state.view === 'history' ? state.history : [], translation: null, capture: null };
+    // 加载推送可能先于同一快照的启动回执到达。保留已发生的置顶编号，空基准不参与界面比较。
+    if (pinFeedbackBaseline) result.pinFeedbackBaseline = pinFeedbackBaseline;
     if (state.view === 'settings') Object.assign(result, { serviceCatalog, settingsFilePath });
     if (state.session?.imageData && !['preview', 'explain'].includes(state.view)) {
       const { imageData, ...session } = state.session;
@@ -100,7 +102,7 @@ function createSurfaceDelivery() {
     const compare = kind !== 'panel';
     if (!bootstrap && compare && isDeepStrictEqual(previous?.metadata, next)) return;
     const metadata = compare ? structuredClone(next) : null;
-    // 置顶反馈的基准只属于启动回执，重用该状态做普通推送时不得延续它。
+    // 启动或恢复只记录已有的置顶事件，不播放它。
     if (bootstrap && kind === 'panel') {
       next.pinFeedbackBaseline = next.pinFeedback?.id ?? state.pinFeedbackBaseline ?? null;
       next.pinFeedback = null;
