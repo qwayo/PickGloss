@@ -7,6 +7,7 @@ import { createSettingsAutosave } from './settings-autosave.js';
 import { mountOrb } from './orb.js';
 import { mountPanelResize } from './panel-resize.js';
 import { createLayoutContentTransition } from './layout-motion.js';
+import { createStateReceiver, sameContent } from './state-receiver.mjs';
 
 const root = document.getElementById('app');
 let orbUI = null;
@@ -66,6 +67,7 @@ let draftTimer = null;
 let draftWork = Promise.resolve();
 let unsubscribe = null;
 let unsubscribeQuit = null;
+let stateReceiver = null;
 let captureImage = '';
 let crop = null;
 let dragStart = null;
@@ -630,7 +632,7 @@ function webSearchEnabled(active = session()) {
 }
 function isStreaming() {
   const current = thread();
-  const status = current.status || [...(current.messages || [])].reverse().find(message => message.role === 'assistant')?.status;
+  const status = state?.threadStatus || current.status || current.messages?.findLast(message => message.role === 'assistant')?.status;
   return ['streaming', 'loading', 'pending', 'generating', 'running'].includes(status);
 }
 function effectiveProvider(kind, settings=state?.settings) {
@@ -686,6 +688,7 @@ function receive(next) {
   const appearance = next.settings?.prefs?.appearance;
   appearanceUI.receive(surface === 'translation' ? { ...appearance, current: { ...appearance?.current, material: 'glass', opacity: 72 } } : appearance, next.status || {});
   shortcutsUI.receive(next.settings?.prefs, next.status || {});
+  if (surface === 'translation-overlay' && previous && sameContent(previous, next)) return;
   if (!previous) { historySearch = next.historyQuery || ''; historyFilter = next.historySavedOnly ? 'saved' : 'all'; }
   if (state.view === 'history' && (previous?.view !== 'history' || previous.historyOpenId !== next.historyOpenId)) historyVisible = 50;
   if (previous?.view === 'history' && (state.view !== 'history' || previous.historyOpenId !== next.historyOpenId)) {
@@ -711,9 +714,9 @@ function receive(next) {
       delete content.updateCheck;
       delete content.startupSwitchAvailable;
     }
-    return JSON.stringify({ ...content, status: visibleStatus });
+    return { ...content, status: visibleStatus };
   };
-  if (surface === 'panel' && previous && contentState(previous) === contentState(next)) {
+  if (surface === 'panel' && previous && sameContent(contentState(previous), contentState(next))) {
     if (next.view === 'settings' && settingsSaveDepth > 0) {
       syncServiceProfileMetadata();
     }
@@ -746,12 +749,12 @@ function updateStreamingText(previous, next) {
     const current = active?.threads?.[currentMode];
     if (!active || active.id !== next.session?.id || active.activeMode !== next.session?.activeMode || current?.status !== 'streaming') return null;
     // 历史列表和会话落盘时间不影响当前解释面板，也不应打断点击。
-    return JSON.stringify({ ...value, history: null, session: { ...active, updatedAt: null, threads: { ...active.threads, [currentMode]: {
+    return { ...value, history: null, session: { ...active, updatedAt: null, threads: { ...active.threads, [currentMode]: {
       ...current, messages: current.messages.map(message => message.role === 'assistant' && message.status === 'streaming' ? { ...message, content: null } : message),
-    } } } });
+    } } } };
   }
   const before = structure(previous);
-  if (before === null || before !== structure(next)) return false;
+  if (before === null || !sameContent(before, structure(next))) return false;
   // 按住控件时先保留布局，松开并完成 click 后补绘，避免新增段落把控件推走。
   if (pressedAnswerControl?.isConnected) { deferredAnswerUpdate = true; return true; }
   const messages = thread().messages;
@@ -761,9 +764,11 @@ function updateStreamingText(previous, next) {
   const atBottom = body && body.scrollHeight - body.clientHeight - body.scrollTop < 36;
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index];
+    // 上面的结构检查已确认只有生成中的正文可能变化，旧回答和复制按钮保持原样。
+    if (message.role !== 'assistant' || message.status !== 'streaming') continue;
     const content = message.content || '';
     const text = nodes[index].querySelector('.message-content');
-    if (message.role === 'assistant' && message.content) renderAnswer(text, message.content);
+    if (message.content) renderAnswer(text, message.content);
     else if (text.textContent !== content) text.textContent = content;
     if (message.content) nodes[index].querySelector('.stream-status')?.remove();
     const copy = nodes[index].querySelector('[data-copy-answer]');
@@ -852,10 +857,12 @@ function render() {
   panel.append(body);
   if (view === 'explain' && session()) panel.append(composer());
   panel.append(footer(view));
-  const globalError = errors.get('global') || (statusErrorKey() !== dismissedStatusError ? state.status?.error : '');
+  const missingImage = state.session?.imageVersion && !state.session.imageData;
+  const globalError = errors.get('global') || (missingImage ? '截图暂时无法加载。' : statusErrorKey() !== dismissedStatusError ? state.status?.error : '');
   if (globalError) panel.append(el('div', { class: 'global-error', role: 'alert' },
     el('span', {}, globalError),
-    button('关闭提示', () => { errors.delete('global'); dismissedStatusError = statusErrorKey(); render(); }, { icon: 'close', iconOnly: true, class: 'icon-button' })));
+    missingImage ? button('重试加载截图', () => stateReceiver.refresh(), { icon: 'retry', iconOnly: true, class: 'icon-button' })
+      : button('关闭提示', () => { errors.delete('global'); dismissedStatusError = statusErrorKey(); render(); }, { icon: 'close', iconOnly: true, class: 'icon-button' })));
   if (state.status?.nativeRoundedFrame) panel.append(nativePinFrame());
   root.replaceChildren(panel);
   syncWindowLayout();
@@ -2361,7 +2368,7 @@ function renderMenu() {
 function renderCapture() {
   const id = state.capture?.id || null;
   const preview = state.capture?.imageData;
-  const incoming = typeof preview === 'string' && /^data:image\/(?:png|jpeg);base64,[A-Za-z0-9+/=\r\n]+$/.test(preview) ? preview : '';
+  const incoming = preview === captureImage || (typeof preview === 'string' && /^data:image\/(?:png|jpeg);base64,[A-Za-z0-9+/=\r\n]+$/.test(preview)) ? preview : '';
   const data = incoming || (id && id === captureId ? captureImage : '');
   if (captureId === id && captureImage === data && root.querySelector('.capture-surface')) {
     const saved = state.settings?.prefs?.screenshotTranslation;
@@ -2569,11 +2576,11 @@ async function bootstrap() {
   }
   if (typeof unsubscribe === 'function') unsubscribe();
   if (typeof unsubscribeQuit === 'function') unsubscribeQuit();
-  unsubscribe = window.pickgloss.onState(receive);
+  stateReceiver = createStateReceiver({ apply: receive, bootstrap: payload => call('bootstrap', payload, { render: false }) });
+  unsubscribe = window.pickgloss.onState(stateReceiver.receive);
   unsubscribeQuit = window.pickgloss.onBeforeQuit?.(options => flushDraft(options));
-  const result = await call('bootstrap', {}, { render: false });
-  if (result.ok && result.value) receive(result.value);
-  else if (!state) {
+  const result = await stateReceiver.refresh({ subscribed: true });
+  if ((!result.ok || !result.value) && !state) {
     root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, 'PickGloss暂时无法打开'), el('p', { role: 'alert' }, result.error || '没有取得应用状态。'), button('重试', bootstrap, { class: 'primary' })));
     root.setAttribute('aria-busy', 'false');
   }

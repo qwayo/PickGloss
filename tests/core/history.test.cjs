@@ -176,10 +176,13 @@ test('只有新增解释或追问推动排序，收藏、改名、草稿、模�
 async function mainHarness(store, stream) {
   const codePath = path.join(__dirname, '../../src/main.cjs');
   const broadcasts = [], timers = new Set();
+  let queries = 0;
   const desktop = { broadcast: value => broadcasts.push(value), captureState: () => null, openPanel() {}, hidePanel() {} };
   const electron = { app: { setPath() {}, getPath: () => '隔离测试目录', setName() {}, setAppUserModelId() {}, requestSingleInstanceLock: () => true,
     on() {}, whenReady: () => new Promise(() => {}) }, net: { fetch: () => assert.fail('历史操作不能调用网络') } };
-  const context = { require: name => name === 'electron' ? electron : name === './core/provider.cjs' ? {
+  const context = { require: name => name === 'electron' ? electron : name === './core/history.cjs' ? {
+    historyEntry, queryHistory: (...args) => { queries++; return queryHistory(...args); },
+  } : name === './core/provider.cjs' ? {
     ...require('../../src/core/provider.cjs'), streamCompletion: stream || (async ({ onDelta }) => onDelta('隔离模型回答')),
   } : name.startsWith('./') ? require(path.join(path.dirname(codePath), name)) : require(name),
   process: { argv: [], env: {}, pid: 1 }, structuredClone, AbortController,
@@ -188,10 +191,55 @@ async function mainHarness(store, stream) {
   vm.createContext(context);
   vm.runInContext(await fs.readFile(codePath, 'utf8') + `
     store=auditStore; desktop=auditDesktop; settings={};
-    globalThis.audit={handle,state,startRequest,persist,cache,jobs};
+    globalThis.audit={handle,state,emit,startRequest,persist,cache,jobs};
   `, context);
-  return { ...context.audit, broadcasts, dispose() { for (const timer of timers) clearTimeout(timer); } };
+  return { ...context.audit, broadcasts, queries: () => queries, dispose() { for (const timer of timers) clearTimeout(timer); } };
 }
+
+test('只有历史页查询列表，解释推送与其他页面保留筛选条件并可重入检索', async t => {
+  const { store } = await setup();
+  const record = await store.createSession({ text: '完整材料', saved: true });
+  const app = await mainHarness(store); t.after(() => app.dispose());
+  await app.handle('search-history', { query: '更新后的标题', savedOnly: true });
+  await app.handle('open-session', { id: record.id });
+  for (let i = 0; i < 100; i++) await app.emit();
+  await app.handle('rename-session', { id: record.id, title: '更新后的标题' });
+  for (const view of ['paste', 'settings', 'context', 'preview', 'explain']) {
+    await app.handle('navigate', { view });
+    const state = await app.handle('bootstrap');
+    assert.equal(state.history.length, 0);
+    assert.equal(state.historyQuery, '更新后的标题');
+    assert.equal(state.historySavedOnly, true);
+    assert.equal(state.session.id, record.id);
+  }
+  assert.equal(app.queries(), 0);
+  assert.ok(app.broadcasts.every(state => state.history.length === 0));
+  await app.handle('open-history');
+  assert.equal(app.queries(), 1);
+  assert.deepEqual(app.broadcasts.at(-1).history.map(entry => entry.id), [record.id]);
+  await app.handle('search-history', { query: '没有匹配项' });
+  assert.equal(app.broadcasts.at(-1).history.length, 0);
+});
+
+test('跳过列表查询仍等待存储加载，加载失败可重试，切页以加载完成时的视图为准', async t => {
+  const { store } = await setup();
+  const record = await store.createSession({ text: '延迟加载' });
+  const original = store.listSessions.bind(store);
+  const app = await mainHarness(store); t.after(() => app.dispose());
+  store.listSessions = async () => { throw Error('模拟读取失败'); };
+  await assert.rejects(app.handle('bootstrap'), /模拟读取失败/);
+  let resolveLoading;
+  const loading = new Promise(resolve => { resolveLoading = resolve; });
+  store.listSessions = () => loading;
+  const bootstrap = app.handle('bootstrap');
+  const navigate = app.handle('navigate', { view: 'history' });
+  store.listSessions = original;
+  resolveLoading([]);
+  await navigate;
+  const state = await bootstrap;
+  assert.equal(state.view, 'history');
+  assert.equal(state.history[0].id, record.id);
+});
 
 test('主进程刷新与重新进入历史均能发现还原目录，标题、截图和各模式历史可继续打开', async t => {
   const fixture = await setup();
@@ -235,6 +283,8 @@ test('真实主进程请求生命周期中改名，后续流式保存不覆盖�
   assert.equal(loaded.threads.independent.messages.at(-1).content, '开始回答，完成回答');
   await app.handle('open-session', { id: session.id }); assert.equal(requests, 1);
   await app.handle('search-history', { query: '完成回答', savedOnly: false });
+  assert.equal((await app.state()).history.length, 0, '解释页只保留检索条件');
+  await app.handle('open-history');
   assert.equal((await app.state()).history.length, 1);
 });
 

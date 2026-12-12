@@ -180,6 +180,8 @@ async function run(output) {
     await field('paste-text', '第二条隔离会话');
     await click('开始解释');
     await visible(`document.querySelector('.selected-word')?.textContent === '第二条隔离会话'`);
+    const older = await ui(`window.pickgloss.invoke('bootstrap').then(r=>r.value.session.id)`);
+    assert.ok(older, '第二条材料应有可重开的会话编号');
     assert.equal(requests.length, 1, '缺少上下文的第二条材料不应自动请求');
     await click('会话历史');
     await visible(`document.querySelectorAll('.history-item').length === 2`);
@@ -205,9 +207,14 @@ async function run(output) {
     assert.equal(await ui(`document.querySelector('.conversation')?.textContent.includes(${quoteJavaScriptString(answers[0])}) && document.querySelector('.conversation')?.textContent.includes(${quoteJavaScriptString(answers[1])})`), true);
     assert.equal(requests.length, 2, '历史重开不应自动请求模型');
     // 先让旧会话成为当前会话，再打开一个筛空的历史页；入口仍应取全局最新活动。
-    const older = await ui(`window.pickgloss.invoke('bootstrap').then(r=>r.value.history.find(s=>s.text==='第二条隔离会话').id)`);
-    await ui(`window.pickgloss.invoke('open-session',{id:${quoteJavaScriptString(older)}})`);
-    await ui(`window.pickgloss.invoke('search-history',{query:'不存在的筛选',savedOnly:true})`);
+    assert.equal((await ui(`window.pickgloss.invoke('open-session',{id:${quoteJavaScriptString(older)}})`)).ok, true);
+    await visible(`document.querySelector('.selected-word')?.textContent === '第二条隔离会话'`);
+    await click('会话历史');
+    await visible(`document.querySelectorAll('.history-item').length === 2`);
+    await click('手动收藏');
+    await visible(`document.querySelector('.history-count')?.textContent === '0 个会话'`);
+    await field('history-search', '不存在的筛选');
+    await visible(`document.querySelector('.history-count')?.textContent === '找到 0 个会话'`);
     assert.equal((await ui(`window.pickgloss.invoke('open-latest-session')`)).ok, true);
     await visible(`document.querySelector('.selected-word')?.textContent === ${quoteJavaScriptString(selectedText)}`);
     assert.equal(requests.length, 2, '打开最新会话不得重发模型请求');

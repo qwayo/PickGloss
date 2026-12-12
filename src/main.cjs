@@ -73,6 +73,7 @@ let shortcuts, pinFeedback = null;
 let orbActivationWork = Promise.resolve();
 let pinned = false, wide = false, quitting = false, readyToExit = false, emitTimer;
 let historyCache = [], historyDirty = true;
+let stateRevision = 0;
 let historyRevision = 0, historyLoad = null, historyQuery = '', historySavedOnly = false, historyOpenId = 0;
 const cache = new Map(), jobs = new Map();
 let translation = null, translationJob = null, captureMode = 'explain';
@@ -160,7 +161,9 @@ async function loadHistory() {
 }
 async function state() {
   await loadHistory();
-  return { view, session: active() || null, history: queryHistory(historyCache, { query: historyQuery, savedOnly: historySavedOnly }),
+  // 加载仍检查本地数据。只有历史页需要对全库筛选、排序和构造展示条目。
+  const history = view === 'history' ? queryHistory(historyCache, { query: historyQuery, savedOnly: historySavedOnly }) : [];
+  return { stateRevision: ++stateRevision, view, session: active() || null, history,
     historyQuery, historySavedOnly, historyOpenId, settings, settingsSection,
     updateCheck: updateCheck?.snapshot() ?? null, startupSwitchAvailable,
     serviceCatalog: { models: MODEL_PROVIDERS, search: SEARCH_PROVIDERS, ocr: OCR_PROVIDERS },
@@ -846,7 +849,7 @@ async function start() {
     try{
       let value=await handle(action,payload);
       if(action==='bootstrap') {
-        if(desktop.stateFor)value=await desktop.stateFor(event,value);
+        if(desktop.stateFor)value=await desktop.stateFor(event,value,{ subscribed: payload?.subscribed === true });
         smokeBridge?.resolve(true);
       }
       return{ok:true,value};

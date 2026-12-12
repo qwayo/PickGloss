@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+let receiver;
+test.before(async () => { receiver = await import('../../src/renderer/state-receiver.mjs'); });
 
 // 在隔离上下文执行真实界面逻辑；只替换绘制和 IPC，不启动窗口或发送网络请求。
 function renderer(invoke = async () => ({ ok: true })) {
@@ -12,6 +14,7 @@ function renderer(invoke = async () => ({ ok: true })) {
   let timer, beforeQuit;
   const root = { style: {}, querySelector: () => null, querySelectorAll: () => [], setAttribute() {} };
   const context = {
+    ...receiver,
     document: { documentElement: { classList: { toggle() {} } }, getElementById: () => root, addEventListener() {} },
     location: { search: '?window=panel' }, URLSearchParams,
     contextParts: source => [{text: source, selected: false}],

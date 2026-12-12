@@ -14,7 +14,8 @@ test('改动选择：专项、共享依赖与版本打包边界', () => {
   assert.deepEqual(ids(['src/core/history.cjs']), ['ui', 'history']);
   assert.deepEqual(ids(['src/renderer/settings-autosave.js']), ['ui', 'settings']);
   assert.deepEqual(ids(['src/renderer/translation.js']), ['ui', 'translation']);
-  for (const file of ['src/renderer/app.js', 'src/renderer/styles.css', 'src/preload.cjs', 'src/core/store.cjs', 'scripts/check-changes.cjs']) {
+  for (const file of ['src/renderer/app.js', 'src/renderer/styles.css', 'src/renderer/state-receiver.mjs', 'src/windows/surface-state.cjs',
+    'src/preload.cjs', 'src/core/store.cjs', 'scripts/check-changes.cjs']) {
     assert.deepEqual(ids([file]), ['ui', 'settings', 'history', 'translation'], file);
   }
   for (const file of ['package.json', 'package-lock.json', 'scripts/verify-package.cjs', 'scripts/build-native.cjs',
