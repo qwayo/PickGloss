@@ -90,7 +90,7 @@ async function handle(action, payload = {}) {
 }
 ipcMain.handle('pickgloss:action', async (event, action, payload) => {
   if (!desktop.authorize(event, action)) return { ok: false, error: '此测试窗口未授权' };
-  try { const value = await handle(action, payload); return { ok: true, value: action === 'bootstrap' ? desktop.stateFor(event, value) : value }; }
+  try { const value = await handle(action, payload); return { ok: true, value: action === 'bootstrap' ? desktop.stateFor(event, value, { subscribed: payload?.subscribed === true }) : value }; }
   catch (error) { return { ok: false, error: error.message }; }
 });
 app.whenReady().then(async () => {
@@ -128,7 +128,12 @@ app.whenReady().then(async () => {
     await click(panel, '.panel-footer [aria-label="收藏当前会话"]');
     await until(() => evaluate(`Boolean(document.querySelector('.panel-footer .starred'))`), '点击收藏后黄色实心星');
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('.panel-footer .starred .icon')).fill`), 'rgb(242, 193, 79)');
-    assert.equal(await evaluate(`getComputedStyle(document.querySelector('.panel'),'::after').borderTopWidth`), '2px');
+    // 原生助手给出按当前 DPI 取整的光条。描边不占用内容区。
+    await until(() => evaluate(`parseFloat(document.documentElement.style.getPropertyValue('--native-pin-band')) > 0`), '置顶光条尺寸');
+    const band = await evaluate(`parseFloat(document.documentElement.style.getPropertyValue('--native-pin-band'))`);
+    const scale = await evaluate('devicePixelRatio');
+    assert.equal(await evaluate(`parseFloat(getComputedStyle(document.querySelector('.panel'),'::after').borderTopWidth)`), Math.floor(band * scale) / scale);
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector('.panel')).borderTopWidth`), '0px');
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('.panel')).borderColor`), 'rgb(220, 135, 61)');
     emit(); await evaluate('Promise.resolve()'); assert.equal(await evaluate('window.soundCount'), 1, '普通推送不重复声音');
     await screenshot(panel, '炭黑小窗-置顶.png');
@@ -141,8 +146,20 @@ app.whenReady().then(async () => {
     const menu = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().includes('window=menu')); menu.webContents.on('console-message', event => { if (event.level === 'error') errors.push(event.message); });
     await until(() => menu.webContents.executeJavaScript(`Boolean(document.querySelector('.quick-menu'))&&document.querySelector('.quick-menu').style.opacity==='1'`), '菜单就绪');
     assert.equal(fixture.status.menuOpen, true);
-    assert.equal(await menu.webContents.executeJavaScript(`document.querySelectorAll('.quick-menu-item').length`), 11);
+    const commands = () => menu.webContents.executeJavaScript(`[...document.querySelectorAll('.quick-menu-item')].map(item => item.dataset.menuCommand)`);
+    const idle = ['paste', 'capture', 'history', 'general-settings', 'settings', 'appearance', 'shortcuts', 'toggle-orb', 'toggle-selection', 'quit'];
+    assert.deepEqual(await commands(), idle);
     await screenshot(menu, '炭黑快捷菜单.png');
+    const thread = fixture.session.threads[fixture.session.activeMode];
+    const previousStatus = thread.status;
+    thread.status = 'streaming'; emit();
+    await until(async () => (await commands()).includes('stop'), '生成时添加停止菜单项');
+    const streaming = await commands();
+    assert.equal(streaming.length, idle.length + 1);
+    assert.deepEqual(streaming.filter(command => command !== 'stop'), idle);
+    thread.status = previousStatus; emit();
+    await until(async () => !(await commands()).includes('stop'), '结束后移除停止菜单项');
+    assert.deepEqual(await commands(), idle);
     await menu.webContents.executeJavaScript(`document.querySelector('.menu-surface').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))`);
     await until(() => !fixture.status.menuOpen && calls.some(call => call.action === 'menu-close' && call.payload.finished), '外部区域关闭及动画确认');
     desktop.menu({ source: 'panel' });
@@ -151,28 +168,36 @@ app.whenReady().then(async () => {
     await until(() => evaluate(`document.querySelector('[data-settings-section="shortcuts"]')?.hidden===false`), '快捷键入口');
     await click(panel, '[data-field="shortcut-history"]');
     await until(() => evaluate(`document.querySelector('[data-field="shortcut-history"]').getAttribute('aria-pressed')==='true'`), '开始录制');
+    const savedShortcut = (await store.getSettings()).prefs.shortcuts.history;
     await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'h',code:'KeyH',ctrlKey:true,altKey:true,bubbles:true,cancelable:true}))`);
     assert.equal(controller.snapshot().recording, true, '按下录制键时不提前重新注册');
+    assert.equal((await store.getSettings()).prefs.shortcuts.history, savedShortcut, '松开录制键之前不写盘');
     await evaluate(`document.dispatchEvent(new KeyboardEvent('keyup',{key:'h',code:'KeyH',ctrlKey:true,altKey:true,bubbles:true,cancelable:true}))`);
     await until(() => !controller.snapshot().recording, '松开录制键后恢复');
-    await click(panel, '.shortcut-actions .primary');
-    await until(async () => (await store.getSettings()).prefs.shortcuts.history === 'Ctrl+Alt+H', '组合键写盘');
+    await until(async () => (await store.getSettings()).prefs.shortcuts.history === 'Ctrl+Alt+H', '松键后自动写盘');
     await click(panel, '[data-field="shortcut-appearance"]');
     await until(() => evaluate(`document.querySelector('[data-field="shortcut-appearance"]').getAttribute('aria-pressed')==='true'`), '第二项录制');
     await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'h',code:'KeyH',ctrlKey:true,altKey:true,bubbles:true,cancelable:true}))`);
     assert.match(await evaluate(`document.querySelector('.shortcut-notice').textContent`), /已用于/);
     await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}))`);
     await until(() => !controller.snapshot().recording, 'Esc取消录制');
-    await click(panel, '[data-field="shortcut-history"]'); await until(() => controller.snapshot().recording, '失败保存前录制');
-    await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'j',code:'KeyJ',ctrlKey:true,altKey:true,bubbles:true,cancelable:true}));document.dispatchEvent(new KeyboardEvent('keyup',{key:'j',code:'KeyJ',ctrlKey:true,altKey:true,bubbles:true,cancelable:true}))`);
-    await until(() => !controller.snapshot().recording, '录制完成'); failSave = true;
-    await click(panel, '.shortcut-actions .primary'); await until(() => evaluate(`document.querySelector('.shortcut-notice').classList.contains('is-error')`), '保存失败反馈');
+    async function recordHistoryKey() {
+      await click(panel, '[data-field="shortcut-history"]');
+      await until(() => evaluate(`document.querySelector('[data-field="shortcut-history"]').getAttribute('aria-pressed')==='true'`), '重新录制历史快捷键');
+      await evaluate(`for (const type of ['keydown','keyup']) document.dispatchEvent(new KeyboardEvent(type,{key:'j',code:'KeyJ',ctrlKey:true,altKey:true,bubbles:true,cancelable:true}))`);
+      await until(() => !controller.snapshot().recording, '录制完成');
+    }
+    failSave = true;
+    await recordHistoryKey();
+    await until(() => evaluate(`document.querySelector('.shortcut-notice.is-error')?.textContent.includes('设置保存失败')`), '自动保存失败反馈');
     assert.match(await evaluate(`document.querySelector('[data-field="shortcut-history"]').textContent`), /J/);
-    assert.equal((await store.getSettings()).prefs.shortcuts.history, 'Ctrl+Alt+H'); failSave = false;
-    await click(panel, '.shortcut-actions .primary'); await until(async () => (await store.getSettings()).prefs.shortcuts.history === 'Ctrl+Alt+J', '重试保存');
+    assert.equal((await store.getSettings()).prefs.shortcuts.history, 'Ctrl+Alt+H');
+    failSave = false;
+    await recordHistoryKey();
+    await until(async () => (await store.getSettings()).prefs.shortcuts.history === 'Ctrl+Alt+J', '重新录制后写盘');
     await evaluate(`document.querySelector('[data-scroll="body"]').scrollTop=0`); await screenshot(panel, '小窗快捷键设置.png');
     await evaluate(`document.querySelector('[data-scroll="body"]').scrollTop=99999`); await screenshot(panel, '小窗快捷键设置-底部.png');
-    assert.equal(await evaluate(`(()=>{const save=document.querySelector('.shortcut-actions .primary').getBoundingClientRect();return save.bottom<document.querySelector('.panel-footer').getBoundingClientRect().top&&save.top>document.querySelector('.panel-bar').getBoundingClientRect().bottom})()`), true, '小窗设置底部保存可达');
+    assert.equal(await evaluate(`(()=>{const reset=document.querySelector('.shortcut-actions button').getBoundingClientRect();return reset.bottom<document.querySelector('.panel-footer').getBoundingClientRect().top&&reset.top>document.querySelector('.panel-bar').getBoundingClientRect().bottom})()`), true, '小窗设置底部恢复默认可达');
     fixture.wide = true; desktop.setAppearance({ ...fixture.settings.prefs.appearance, reducedMotion: true }); desktop.setWide(true); emit();
     await until(() => evaluate(`document.querySelector('.panel').classList.contains('reading-layout')`), '宽版设置');
     await evaluate(`document.querySelector('[data-scroll="body"]').scrollTop=0`); await screenshot(panel, '阅读视图快捷键设置.png');
@@ -218,7 +243,12 @@ app.whenReady().then(async () => {
     await handle('open-shortcuts'); await until(() => evaluate(`document.querySelector('[data-settings-section="shortcuts"]')?.hidden===false`), '快捷键重载');
     assert.match(await evaluate(`document.querySelector('[data-field="shortcut-history"]').textContent`), /J/);
     assert.equal(BrowserWindow.getAllWindows().every(win => !win.isVisible()), true); assert.deepEqual(errors, []);
-    await fs.writeFile(path.join(output, '界面精修检查.json'), JSON.stringify({ 通过: true, 源码位置: sourceRoot, 隐藏窗口: true, 置顶边框与声音事件: true, 外部关闭菜单: true, 录制松键后恢复: true, 重复组合拒绝: true, 快捷键保存失败保留与重载: true, 历史分组搜索收藏改名失败保留与取消删除: true, 未注册系统热键: true, 未播放真实声音: true, 未读取真实屏幕: true, 显示调用由替身拦截次数: showCalls.length }, null, 2));
+    await fs.writeFile(path.join(output, '界面精修检查.json'), JSON.stringify({
+      通过: true, 源码位置: sourceRoot, 隐藏窗口: true, 置顶边框与声音事件: true, 原生描边宽度: band, 界面缩放: scale,
+      空闲菜单: idle, 生成时菜单: streaming, 外部关闭菜单: true, 录制松键后恢复: true, 重复组合拒绝: true,
+      快捷键保存失败保留与重载: true, 历史分组搜索收藏改名失败保留与取消删除: true,
+      未注册系统热键: true, 未播放真实声音: true, 未读取真实屏幕: true, 显示调用由替身拦截次数: showCalls.length,
+    }, null, 2));
     await controller.dispose(); clearTimeout(timeout); desktop.dispose(); console.log('界面精修：置顶、菜单外部关闭、快捷键录制与保存读回、历史完整流程通过。'); app.exit(0);
   } catch (error) { console.error(error); console.error(errors); if (panel && !panel.isDestroyed()) console.error(await evaluate('document.body.innerText')); clearTimeout(timeout); desktop?.dispose(); app.exit(1); }
 });

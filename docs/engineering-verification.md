@@ -27,6 +27,8 @@ runSteps([
 
 ## 隐藏界面与便携包
 
+复核窗口投送对菜单和设置的影响时，先运行 `npm run build:native`，再用项目内的 Electron 执行 `electron scripts/check-ui-refinements.cjs --output-dir output/verification/refinements-current`。检查会核对当前缩放下的原生描边、置顶反馈、生成前后停止菜单项的增减，以及快捷键松开后自动写盘、失败保留和重载。系统热键和声音使用替身。
+
 | 入口 | 覆盖 | 运行阶段 |
 | --- | --- | --- |
 | `npm run check:ui` | 唯一点击夹具、300×483 服务界面、流式回答交互、正式桌面模块隐藏检查 | Windows 普通 CI 与本机 |
@@ -102,7 +104,7 @@ npm run check:native-edges -- --output-dir output/verification/native-current
 
 修改截图校验或存储时，运行 `node --test tests/core/provider.test.cjs tests/core/store.test.cjs tests/core/history.test.cjs`。模型消息用 `checkPng` 检查完整的 Base64 编码和 PNG 头部。需要原始字节的路径用 `png` 解码完整图片。磁盘读取用 `pngBytes` 检查已有字节。会话更新即使指定 `returnImage: false`，也要在写入前后各读取并校验一次截图。测试覆盖非规范填充、发送前改图、读回损坏，以及改名和保存草稿后的原图传递。
 
-`node scripts/check-capture-latency.cjs --electron --cycles=3 --assert-fast --report=output/verification/capture-hidden.json` 使用真实隐藏 Electron 界面和预制像素，明确禁用原生截图助手，仅验证编码、定向传输、解码及复用，不代表真实取图延迟。
+`node scripts/check-capture-latency.cjs --electron --cycles=3 --assert-fast --report=output/verification/capture-hidden.json` 使用真实隐藏 Electron 界面和预制像素，明确禁用原生截图助手。每次框选只编码和投送一次完整预览，连续截图复用窗口。无关的划词变化不向框选窗口发送状态，目标语言变化应更新下拉框且不重建图片节点。这项检查不代表真实取图延迟。
 
 可交互的单屏 Windows 桌面另运行：
 
