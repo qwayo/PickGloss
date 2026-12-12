@@ -332,7 +332,9 @@ window.addEventListener('resize', () => {
   }
   // 排版在本次尺寸事件内提交，不晚一帧显示旧的单栏或双栏。
   syncWindowLayout();
-  if (readingLayout !== previousReading && resizeReadingAnchor) restoreReadingAnchor(resizeReadingAnchor);
+  // 原生提交先于最后一次尺寸通知时，淡入期间仍要把原段落交给新的滚动容器。
+  if (layoutToken && !layoutFreeze) restoreReadingAnchor(transitionAnchor);
+  else if (readingLayout !== previousReading && resizeReadingAnchor) restoreReadingAnchor(resizeReadingAnchor);
   layoutFrame = requestAnimationFrame(() => {
     if (!state?.status?.windowTransitioning) for (const input of root.querySelectorAll('[data-field="question"]')) updateField(input);
   });

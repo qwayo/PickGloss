@@ -38,6 +38,36 @@ async function settledLayout(reading) {
   await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
 }
 async function click(selector) { await readyControl(selector); await driver.click(undefined, { selector, allowErrors: true }); }
+// 模拟原生提交已到、客户区尺寸仍滞后的顺序。暂停淡入以精确控制交接时机，不依赖机器帧率。
+async function expandWithLateResize() {
+  const setBounds = win.setBounds.bind(win);
+  let target;
+  win.setBounds = (bounds, ...args) => {
+    if (bounds.width > 546) target = bounds;
+    return setBounds({ ...bounds, width: Math.min(546, bounds.width) }, ...args);
+  };
+  await evaluate(`(()=>{
+    const host = document.documentElement;
+    const observer = new MutationObserver(()=>{
+      if (!host.classList.contains('layout-preparing') || host.classList.contains('layout-content-hidden')) return;
+      observer.disconnect();
+      window.lateMotion = document.getAnimations().filter(a=>a.effect?.target?.parentElement?.classList.contains('panel'));
+      for(const a of window.lateMotion) a.pause();
+    });
+    observer.observe(host, {attributes:true,attributeFilter:['class']});
+  })()`);
+  try {
+    await click('.layout-toggle');
+    await waitFor(async () => !fixture.status.windowTransitioning && target?.width >= 858 &&
+      await evaluate('innerWidth<640 && window.lateMotion?.length>0'), '窄窗提交后开始淡入');
+  } finally { win.setBounds = setBounds; }
+  const before = await evaluate('innerWidth');
+  win.setBounds(target);
+  await waitFor(() => evaluate(`innerWidth>=858 && document.querySelector('[data-scroll="body"]')?.classList.contains('answer-pane')`), '迟到的宽窗尺寸');
+  assert.equal(await evaluate(`document.documentElement.classList.contains('layout-preparing')`), true, '滚动容器应在淡入结束前切换');
+  observations.push({ 检查: '提交后迟到的客户区尺寸', 尺寸通知前: before, 尺寸通知后: await evaluate('innerWidth') });
+  await evaluate('window.lateMotion.forEach(a=>a.finish())');
+}
 async function input(selector, value) { await readyControl(selector); await evaluate(`(()=>{const nodes=document.querySelectorAll(${quoteJavaScriptString(selector)});const node=nodes[0];if(nodes.length!==1||!node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})||node.disabled)throw Error('输入目标必须唯一、可见且启用');node.focus();node.value=${quoteJavaScriptString(value)};node.dispatchEvent(new Event('input',{bubbles:true}));})()`); }
 async function shot(name) {
   await evaluate(`Promise.all(document.getAnimations().filter(animation=>animation.effect?.getTiming().iterations!==Infinity).map(animation=>animation.finished.catch(()=>{})))`);
@@ -172,7 +202,9 @@ app.whenReady().then(async () => {
     const pushedAnchor = await evaluate(`(()=>{const scroller=document.querySelector('[data-scroll="body"]'),nodes=[...document.querySelectorAll('.message-content > *')],edge=scroller.getBoundingClientRect().top;const block=nodes.find(node=>node.getBoundingClientRect().bottom>edge+12);return {text:block.textContent,offset:block.getBoundingClientRect().top-edge};})()`);
     assert.equal(pushedAnchor.text, beforeAnchor.text, '同尺寸状态推送不覆盖刚发生的滚动');
     assert.ok(Math.abs(pushedAnchor.offset - beforeAnchor.offset) <= 3, JSON.stringify({ beforeAnchor, pushedAnchor }));
-    await click('.layout-toggle'); await waitFor(async () => !fixture.status.windowTransitioning && win.getBounds().width >= 858, '阅读终态');
+    if (process.argv.includes('--late-client')) await expandWithLateResize();
+    else await click('.layout-toggle');
+    await waitFor(async () => !fixture.status.windowTransitioning && win.getBounds().width >= 858, '阅读终态');
     await waitFor(()=>evaluate(`document.querySelector('.panel').classList.contains('reading-layout')&&document.querySelector('[data-scroll="body"]').classList.contains('answer-pane')`),'渲染器阅读布局');
     await settledLayout(true);
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('.message')).fontSize`), '16px');

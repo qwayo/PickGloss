@@ -28,6 +28,7 @@ function buildSteps(selected, { interactive, ocr, output }) {
   if (has('ui')) steps.push({ id: 'ui', name: '基础隐藏界面', command: process.execPath, args: [path.join(__dirname, 'check-ui.cjs'), '--output-dir', path.join(output, 'ui')] });
   if (has('settings')) {
     steps.push(step('settings-save', '设置真实临时存储、失败草稿与恢复及正常动效阅读位置', 'check-ui-appearance.cjs', ['--normal-motion']));
+    steps.push(step('settings-reading-late', '原生提交后客户区尺寸迟到时的阅读位置', 'check-ui-appearance.cjs', ['--normal-motion', '--late-client', '--anchor-only']));
     steps.push(step('settings-reading-reduced', '减少动态效果下的阅读位置与草稿', 'check-ui-appearance.cjs', ['--reduced-motion', '--anchor-only']));
     steps.push(step('settings-recovery', '设置恢复与关闭阻断解除', 'check-settings-recovery.cjs'));
     steps.push(step('settings-visual', '设置窄窗及保存状态布局', 'check-settings-visual-repair.cjs'));
