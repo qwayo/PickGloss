@@ -1,6 +1,6 @@
 # 第三方许可与素材来源
 
-更新：2026-10-22。
+更新于 2026-12-12。
 
 本文件汇总 PickGloss 源码、便携包和发布素材中的第三方组件与自制素材来源。它不替代各组件自带的完整许可证文本；便携包会同时保留实际运行时依赖的许可证原文件。
 
@@ -15,7 +15,7 @@
 | node-gyp-build | 4.8.4 | MIT | `node_modules/node-gyp-build/LICENSE` |
 | punycode.js | 2.3.1 | MIT | `node_modules/punycode.js/LICENSE-MIT.txt` |
 | uc.micro | 3.0.0 | MIT | `node_modules/uc.micro/LICENSE.txt` |
-| Electron / Chromium | 45.2.1 | MIT 及 Chromium 第三方许可 | `LICENSE`、`LICENSES.chromium.html` |
+| Electron / Chromium | 45.6.1 | MIT 及 Chromium 第三方许可 | `LICENSE`、`LICENSES.chromium.html` |
 
 `selection-hook` 的预编译二进制位于 `prebuilds/win32-x64/selection-hook.node`，随同其 MIT 许可证分发。Electron 的许可证与 Chromium credits 由打包器保留在便携包根目录，项目打包校验会要求这些文件存在。
 
