@@ -159,7 +159,11 @@ app.whenReady().then(async () => {
     assert.notEqual(starStyle.fill, 'none', '已收藏星形保持填充');
     const tabRect = await win.webContents.executeJavaScript(`(() => {const r=document.querySelector('.mode-tabs[aria-label="解释模式"] button').getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};})()`);
     win.webContents.sendInputEvent({ type: 'mouseMove', ...tabRect });
-    await delay(350);
+    // 隐藏窗口可能低频刷新。等实际悬停和过渡结束，再独立检查最终样式。
+    await waitFor(`(() => {
+      const node = document.querySelector('.mode-tabs[aria-label="解释模式"] button');
+      return node?.matches(':hover') && !node.getAnimations({ subtree: true }).some(a => a.transitionProperty === 'opacity' && a.playState !== 'finished');
+    })()`, '解释模式标签悬停过渡结束');
     const tabHover = await win.webContents.executeJavaScript(`(() => {const node=document.querySelector('.mode-tabs[aria-label="解释模式"] button');return {hover:node.matches(':hover'),background:getComputedStyle(node).backgroundColor,pillOpacity:getComputedStyle(node,'::before').opacity,pillRadius:getComputedStyle(node,'::before').borderRadius,indicator:document.querySelector('.mode-tabs[aria-label="解释模式"] .mode-indicator')?.getBoundingClientRect().height};})()`);
     assert.equal(tabHover.hover, true, '解释模式标签有实际悬停');
     assert.equal(tabHover.background, 'rgba(0, 0, 0, 0)', '标签本身不铺矩形背景');
