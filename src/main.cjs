@@ -114,7 +114,7 @@ function requireVerificationLocalService(config) {
 async function persist(value) {
   // 标题通过独立字段更新，后台流式保存不能用旧快照覆盖已经改好的标题。
   const { imageData, id, title, createdAt, updatedAt, lastActivityAt, ...changes } = value;
-  const saved = await store.updateSession(id, structuredClone(changes));
+  const saved = await store.updateSession(id, structuredClone(changes), { returnImage: false });
   if (saved) {
     value.updatedAt = saved.updatedAt; value.lastActivityAt = saved.lastActivityAt;
     rememberHistory(saved);
@@ -525,7 +525,7 @@ const handlers = {
   },
   'rename-session': async payload => {
     const title = text(payload.title, 200, '会话标题', false).trim();
-    const saved = await store.updateSession(payload.id, { title });
+    const saved = await store.updateSession(payload.id, { title }, { returnImage: false });
     const cached = cache.get(saved.id);
     if (cached) { cached.title = saved.title; cached.updatedAt = saved.updatedAt; cached.lastActivityAt = saved.lastActivityAt; }
     rememberHistory(saved);

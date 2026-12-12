@@ -100,6 +100,8 @@ npm run check:native-edges -- --output-dir output/verification/native-current
 
 ## 截图启动耗时与连续截图
 
+修改截图校验或存储时，运行 `node --test tests/core/provider.test.cjs tests/core/store.test.cjs tests/core/history.test.cjs`。模型消息用 `checkPng` 检查完整的 Base64 编码和 PNG 头部。需要原始字节的路径用 `png` 解码完整图片。磁盘读取用 `pngBytes` 检查已有字节。会话更新即使指定 `returnImage: false`，也要在写入前后各读取并校验一次截图。测试覆盖非规范填充、发送前改图、读回损坏，以及改名和保存草稿后的原图传递。
+
 `node scripts/check-capture-latency.cjs --electron --cycles=3 --assert-fast --report=output/verification/capture-hidden.json` 使用真实隐藏 Electron 界面和预制像素，明确禁用原生截图助手，仅验证编码、定向传输、解码及复用，不代表真实取图延迟。
 
 可交互的单屏 Windows 桌面另运行：

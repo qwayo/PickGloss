@@ -346,6 +346,58 @@ test('历史列表只查询截图文件元数据，打开会话仍读取并校�
   await assert.rejects(store.listSessions(), { code: 'DATA_CORRUPT' });
 });
 
+test('更新截图会话前后均读取并检查原图，只给返回值编码', async t => {
+  const { directory, store } = await setup();
+  const session = await store.createSession({ kind: 'image', imageData });
+  const folder = path.join(directory, 'sessions', session.id);
+  const originalRead = fs.readFile, encodings = [];
+  t.mock.method(fs, 'readFile', async (file, ...args) => {
+    const bytes = await originalRead(file, ...args);
+    if (file !== path.join(folder, 'crop.png')) return bytes;
+    const index = encodings.push(0) - 1;
+    const toString = bytes.toString.bind(bytes);
+    bytes.toString = (encoding, ...range) => {
+      if (encoding === 'base64') encodings[index]++;
+      return toString(encoding, ...range);
+    };
+    return bytes;
+  });
+  const updated = await store.updateSession(session.id, { saved: true });
+  assert.equal(updated.imageData, imageData);
+  assert.deepEqual(encodings, [0, 1]);
+
+  const summary = await store.updateSession(session.id, { saved: false }, { returnImage: false });
+  assert.equal(summary.saved, false);
+  assert.equal('imageData' in summary, false);
+  assert.deepEqual(encodings, [0, 1, 0, 0]);
+});
+
+test('截图长度不变时仍阻断损坏的更新，替换后的回读也不能使用旧截图', async t => {
+  const { directory, store } = await setup();
+  const session = await store.createSession({ kind: 'image', imageData });
+  const folder = path.join(directory, 'sessions', session.id);
+  const record = path.join(folder, 'session.json'), image = path.join(folder, 'crop.png');
+  const before = await fs.readFile(record);
+  const originalRead = fs.readFile;
+  let reads = 0, broken = 1;
+  t.mock.method(fs, 'readFile', async (file, ...args) => {
+    const bytes = await originalRead(file, ...args);
+    if (file === image && ++reads === broken) bytes.writeUInt32BE(0, 16);
+    return bytes;
+  });
+  const update = () => store.updateSession(session.id, { note: '新说明' }, { returnImage: false });
+  await assert.rejects(update(), { code: 'DATA_CORRUPT' });
+  assert.deepEqual(await fs.readFile(record), before);
+  assert.equal(reads, 1);
+
+  // 下一轮首次读取正常，第二次读取模拟替换期间图片发生变化。
+  broken = reads + 2;
+  await assert.rejects(update(), { code: 'DATA_CORRUPT' });
+  assert.equal(reads, broken);
+  assert.equal(JSON.parse(await fs.readFile(record, 'utf8')).note, '新说明');
+  assert.equal((await store.getSession(session.id)).imageData, imageData);
+});
+
 test('已有密钥只允许同来源路径更改，跨来源必须重新输入或清除密钥', async () => {
   const { directory, store } = await setup();
   for (const name of ['text', 'vision']) {

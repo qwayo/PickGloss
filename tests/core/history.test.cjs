@@ -375,6 +375,34 @@ test('真实主进程请求生命周期中改名，后续流式保存不覆盖�
   assert.equal((await app.state()).history.length, 1);
 });
 
+test('截图会话改名和保存草稿后，面板与下一次识图请求仍使用原图', async t => {
+  const { store } = await setup();
+  await store.saveSettings({ vision: { baseUrl: 'http://127.0.0.1:1234/v1', model: '隔离识图模型' } });
+  const received = [];
+  const app = await mainHarness(store, async ({ messages, onDelta }) => {
+    for (const message of messages) if (Array.isArray(message.content)) {
+      for (const part of message.content) if (part.type === 'image_url') received.push(part.image_url.url);
+    }
+    onDelta('虚构图像说明');
+  });
+  t.after(() => app.dispose());
+  const { id } = await store.createSession({ kind: 'image', imageData });
+  await app.handle('open-session', { id });
+  await app.handle('rename-session', { id, title: '已改名' });
+  await app.handle('set-draft', { id, mode: 'visual', draft: '请解释' });
+  const current = (await app.state()).session;
+  assert.equal(current.imageData, imageData);
+  assert.equal(current.threads.visual.draft, '请解释');
+  await app.startRequest({ id, mode: 'visual' }, '请解释');
+  await Promise.all([...app.jobs.values()].map(job => job.promise));
+  assert.deepEqual(received, [imageData]);
+  assert.equal((await app.state()).session.imageData, imageData);
+  const saved = await store.getSession(id);
+  assert.equal(saved.title, '已改名');
+  assert.equal(saved.imageData, imageData);
+  assert.equal(saved.threads.visual.status, 'done');
+});
+
 test('生成中的截图会话移入回收目录前完成停止，恢复后保留截图、回答与草稿', async t => {
   const fixture = await setup();
   await fixture.store.saveSettings({ vision: { baseUrl: 'http://127.0.0.1:1234/v1', model: '隔离识图模型' } });
