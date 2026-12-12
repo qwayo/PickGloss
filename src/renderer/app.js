@@ -79,7 +79,7 @@ let windowSizeFeedback = '';
 let generalResetFeedback = '', generalResetting = false;
 let readingLayout = window.innerWidth >= 640;
 let readingAnchor = null;
-let resizeReadingAnchor = null, resizeReadingTimer = null;
+let pendingResize = null;
 let transitionAnchor = null;
 let restoringAnchor = false;
 const tabPositions = new Map();
@@ -128,8 +128,8 @@ function releaseLayoutContent() {
 window.pickgloss.onLayout?.((message, ready, nextFrame) => {
   if (surface !== 'panel') return;
   if (message.phase === 'prepare') {
-    transitionAnchor ||= resizeReadingAnchor || captureReadingAnchor();
-    clearTimeout(resizeReadingTimer); resizeReadingTimer = null; resizeReadingAnchor = null;
+    transitionAnchor ||= pendingResizeAnchor() || captureReadingAnchor();
+    cancelResizeRestore();
     layoutToken = message.id;
     stopLayoutFrames();
     freezeLayoutContent();
@@ -241,7 +241,22 @@ function restoreReadingAnchor(anchor) {
   restoringAnchor = true;
   if (anchor.bottom) scroller.scrollTop = scroller.scrollHeight;
   else scroller.scrollTop += block.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
+  if (pendingResize) pendingResize.top = scroller.scrollTop;
   requestAnimationFrame(() => { restoringAnchor = false; });
+}
+
+function cancelResizeRestore() {
+  if (!pendingResize) return;
+  clearTimeout(pendingResize.timer);
+  pendingResize = null;
+}
+
+function pendingResizeAnchor() {
+  if (!pendingResize) return null;
+  // 重绘或定时器可能先于 scroll 事件执行。同一尺寸下滚动位置已变化时，放弃拉伸前的旧位置。
+  if (layoutViewport === `${window.innerWidth}:${window.innerHeight}` &&
+      root.querySelector('[data-scroll="body"]')?.scrollTop !== pendingResize.top) cancelResizeRestore();
+  return pendingResize?.anchor;
 }
 
 // 状态回推会重建节点，保留动画起点和时间，避免横条被重绘打断。
@@ -311,7 +326,7 @@ function stopTabMotion() {
 }
 
 document.addEventListener('scroll', event => {
-  if (!restoringAnchor && !resizeReadingTimer && !state?.status?.windowTransitioning && event.target?.dataset?.scroll === 'body') readingAnchor = captureReadingAnchor();
+  if (!restoringAnchor && !state?.status?.windowTransitioning && event.target?.dataset?.scroll === 'body' && !pendingResizeAnchor()) readingAnchor = captureReadingAnchor();
 }, true);
 let layoutFrame;
 window.addEventListener('resize', () => {
@@ -321,12 +336,12 @@ window.addEventListener('resize', () => {
   const previousReading = readingLayout;
   if (!layoutToken && !state?.status?.windowTransitioning && state?.view === 'explain') {
     // 保留拉伸前的段落。跨布局时交接一次，拖动停止后恢复同栏换行造成的偏移。
-    resizeReadingAnchor ||= readingAnchor || captureReadingAnchor();
-    clearTimeout(resizeReadingTimer);
-    resizeReadingTimer = setTimeout(() => {
-      resizeReadingTimer = null;
-      restoreReadingAnchor(resizeReadingAnchor);
-      resizeReadingAnchor = null;
+    pendingResize ??= { anchor: readingAnchor || captureReadingAnchor() };
+    clearTimeout(pendingResize.timer);
+    pendingResize.timer = setTimeout(() => {
+      const anchor = pendingResizeAnchor();
+      cancelResizeRestore();
+      restoreReadingAnchor(anchor);
       readingAnchor = captureReadingAnchor();
     }, 120);
   }
@@ -334,7 +349,8 @@ window.addEventListener('resize', () => {
   syncWindowLayout();
   // 原生提交先于最后一次尺寸通知时，淡入期间仍要把原段落交给新的滚动容器。
   if (layoutToken && !layoutFreeze) restoreReadingAnchor(transitionAnchor);
-  else if (readingLayout !== previousReading && resizeReadingAnchor) restoreReadingAnchor(resizeReadingAnchor);
+  else if (readingLayout !== previousReading && pendingResize) restoreReadingAnchor(pendingResize.anchor);
+  if (pendingResize) pendingResize.top = root.querySelector('[data-scroll="body"]')?.scrollTop;
   layoutFrame = requestAnimationFrame(() => {
     if (!state?.status?.windowTransitioning) for (const input of root.querySelectorAll('[data-field="question"]')) updateField(input);
   });
@@ -698,7 +714,10 @@ function receive(next) {
   }
   if (['paste', 'explain', 'preview', 'context'].includes(state.view)) lastContentView = state.view;
   if (state.view === 'settings' && (previous?.view !== 'settings' || previous?.settingsSection !== next.settingsSection)) settingsSection = next.settingsSection || 'service';
-  if (previous?.session?.id !== next.session?.id || previous?.session?.activeMode !== next.session?.activeMode) readingAnchor = null;
+  if (previous?.view !== next.view || previous?.session?.id !== next.session?.id || previous?.session?.activeMode !== next.session?.activeMode) {
+    cancelResizeRestore();
+    readingAnchor = null;
+  }
   const contentState = value => {
     const { wide: _wide, status: nativeStatus, ...content } = value;
     const { wide, windowTransitioning, appearanceDark, appearanceMaterial, reducedMotion, ...visibleStatus } = nativeStatus || {};
@@ -846,7 +865,7 @@ function render() {
   const key = ['explain', 'preview', 'context'].includes(view) ? `${view}:${session()?.id || ''}:${view === 'explain' ? mode() : ''}` : view;
   const saved = key === renderedKey ? snapshot() : null;
   // 同一布局重绘优先读取当前 DOM，滚动事件可能还在派发队列中。
-  const anchor = resizeReadingAnchor || (saved && layoutViewport === `${window.innerWidth}:${window.innerHeight}`
+  const anchor = pendingResizeAnchor() || (saved && layoutViewport === `${window.innerWidth}:${window.innerHeight}`
     ? captureReadingAnchor() : transitionAnchor || readingAnchor);
   const panel = el('main', { class: `panel${view === 'explain' && session() ? ' explain-panel' : ''}${renderedKey ? '' : ' is-entering'}` }, header(view));
   const body = el('section', { class: `panel-body${view === 'settings' ? ' settings-body' : ''}${view === 'paste' ? ' recognition-body' : view === 'preview' ? ' recognition-preview' : ''}`, 'data-scroll': 'body', 'aria-label': view === 'explain' ? '解释会话' : 'PickGloss内容' });
