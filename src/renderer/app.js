@@ -7,6 +7,7 @@ import { createSettingsAutosave } from './settings-autosave.js';
 import { mountOrb } from './orb.js';
 import { mountPanelResize } from './panel-resize.js';
 import { createLayoutContentTransition } from './layout-motion.js';
+import { createStateReceiver, sameContent } from './state-receiver.mjs';
 
 const root = document.getElementById('app');
 let orbUI = null;
@@ -66,6 +67,7 @@ let draftTimer = null;
 let draftWork = Promise.resolve();
 let unsubscribe = null;
 let unsubscribeQuit = null;
+let stateReceiver = null;
 let captureImage = '';
 let crop = null;
 let dragStart = null;
@@ -77,7 +79,7 @@ let windowSizeFeedback = '';
 let generalResetFeedback = '', generalResetting = false;
 let readingLayout = window.innerWidth >= 640;
 let readingAnchor = null;
-let resizeReadingAnchor = null, resizeReadingTimer = null;
+let pendingResize = null;
 let transitionAnchor = null;
 let restoringAnchor = false;
 const tabPositions = new Map();
@@ -126,8 +128,8 @@ function releaseLayoutContent() {
 window.pickgloss.onLayout?.((message, ready, nextFrame) => {
   if (surface !== 'panel') return;
   if (message.phase === 'prepare') {
-    transitionAnchor ||= resizeReadingAnchor || captureReadingAnchor();
-    clearTimeout(resizeReadingTimer); resizeReadingTimer = null; resizeReadingAnchor = null;
+    transitionAnchor ||= pendingResizeAnchor() || captureReadingAnchor();
+    cancelResizeRestore();
     layoutToken = message.id;
     stopLayoutFrames();
     freezeLayoutContent();
@@ -239,7 +241,22 @@ function restoreReadingAnchor(anchor) {
   restoringAnchor = true;
   if (anchor.bottom) scroller.scrollTop = scroller.scrollHeight;
   else scroller.scrollTop += block.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
+  if (pendingResize) pendingResize.top = scroller.scrollTop;
   requestAnimationFrame(() => { restoringAnchor = false; });
+}
+
+function cancelResizeRestore() {
+  if (!pendingResize) return;
+  clearTimeout(pendingResize.timer);
+  pendingResize = null;
+}
+
+function pendingResizeAnchor() {
+  if (!pendingResize) return null;
+  // 重绘或定时器可能先于 scroll 事件执行。同一尺寸下滚动位置已变化时，放弃拉伸前的旧位置。
+  if (layoutViewport === `${window.innerWidth}:${window.innerHeight}` &&
+      root.querySelector('[data-scroll="body"]')?.scrollTop !== pendingResize.top) cancelResizeRestore();
+  return pendingResize?.anchor;
 }
 
 // 状态回推会重建节点，保留动画起点和时间，避免横条被重绘打断。
@@ -309,7 +326,7 @@ function stopTabMotion() {
 }
 
 document.addEventListener('scroll', event => {
-  if (!restoringAnchor && !resizeReadingTimer && !state?.status?.windowTransitioning && event.target?.dataset?.scroll === 'body') readingAnchor = captureReadingAnchor();
+  if (!restoringAnchor && !state?.status?.windowTransitioning && event.target?.dataset?.scroll === 'body' && !pendingResizeAnchor()) readingAnchor = captureReadingAnchor();
 }, true);
 let layoutFrame;
 window.addEventListener('resize', () => {
@@ -319,18 +336,21 @@ window.addEventListener('resize', () => {
   const previousReading = readingLayout;
   if (!layoutToken && !state?.status?.windowTransitioning && state?.view === 'explain') {
     // 保留拉伸前的段落。跨布局时交接一次，拖动停止后恢复同栏换行造成的偏移。
-    resizeReadingAnchor ||= readingAnchor || captureReadingAnchor();
-    clearTimeout(resizeReadingTimer);
-    resizeReadingTimer = setTimeout(() => {
-      resizeReadingTimer = null;
-      restoreReadingAnchor(resizeReadingAnchor);
-      resizeReadingAnchor = null;
+    pendingResize ??= { anchor: readingAnchor || captureReadingAnchor() };
+    clearTimeout(pendingResize.timer);
+    pendingResize.timer = setTimeout(() => {
+      const anchor = pendingResizeAnchor();
+      cancelResizeRestore();
+      restoreReadingAnchor(anchor);
       readingAnchor = captureReadingAnchor();
     }, 120);
   }
   // 排版在本次尺寸事件内提交，不晚一帧显示旧的单栏或双栏。
   syncWindowLayout();
-  if (readingLayout !== previousReading && resizeReadingAnchor) restoreReadingAnchor(resizeReadingAnchor);
+  // 原生提交先于最后一次尺寸通知时，淡入期间仍要把原段落交给新的滚动容器。
+  if (layoutToken && !layoutFreeze) restoreReadingAnchor(transitionAnchor);
+  else if (readingLayout !== previousReading && pendingResize) restoreReadingAnchor(pendingResize.anchor);
+  if (pendingResize) pendingResize.top = root.querySelector('[data-scroll="body"]')?.scrollTop;
   layoutFrame = requestAnimationFrame(() => {
     if (!state?.status?.windowTransitioning) for (const input of root.querySelectorAll('[data-field="question"]')) updateField(input);
   });
@@ -630,7 +650,7 @@ function webSearchEnabled(active = session()) {
 }
 function isStreaming() {
   const current = thread();
-  const status = current.status || [...(current.messages || [])].reverse().find(message => message.role === 'assistant')?.status;
+  const status = state?.threadStatus || current.status || current.messages?.findLast(message => message.role === 'assistant')?.status;
   return ['streaming', 'loading', 'pending', 'generating', 'running'].includes(status);
 }
 function effectiveProvider(kind, settings=state?.settings) {
@@ -686,6 +706,7 @@ function receive(next) {
   const appearance = next.settings?.prefs?.appearance;
   appearanceUI.receive(surface === 'translation' ? { ...appearance, current: { ...appearance?.current, material: 'glass', opacity: 72 } } : appearance, next.status || {});
   shortcutsUI.receive(next.settings?.prefs, next.status || {});
+  if (surface === 'translation-overlay' && previous && sameContent(previous, next)) return;
   if (!previous) { historySearch = next.historyQuery || ''; historyFilter = next.historySavedOnly ? 'saved' : 'all'; }
   if (state.view === 'history' && (previous?.view !== 'history' || previous.historyOpenId !== next.historyOpenId)) historyVisible = 50;
   if (previous?.view === 'history' && (state.view !== 'history' || previous.historyOpenId !== next.historyOpenId)) {
@@ -693,7 +714,10 @@ function receive(next) {
   }
   if (['paste', 'explain', 'preview', 'context'].includes(state.view)) lastContentView = state.view;
   if (state.view === 'settings' && (previous?.view !== 'settings' || previous?.settingsSection !== next.settingsSection)) settingsSection = next.settingsSection || 'service';
-  if (previous?.session?.id !== next.session?.id || previous?.session?.activeMode !== next.session?.activeMode) readingAnchor = null;
+  if (previous?.view !== next.view || previous?.session?.id !== next.session?.id || previous?.session?.activeMode !== next.session?.activeMode) {
+    cancelResizeRestore();
+    readingAnchor = null;
+  }
   const contentState = value => {
     const { wide: _wide, status: nativeStatus, ...content } = value;
     const { wide, windowTransitioning, appearanceDark, appearanceMaterial, reducedMotion, ...visibleStatus } = nativeStatus || {};
@@ -711,9 +735,9 @@ function receive(next) {
       delete content.updateCheck;
       delete content.startupSwitchAvailable;
     }
-    return JSON.stringify({ ...content, status: visibleStatus });
+    return { ...content, status: visibleStatus };
   };
-  if (surface === 'panel' && previous && contentState(previous) === contentState(next)) {
+  if (surface === 'panel' && previous && sameContent(contentState(previous), contentState(next))) {
     if (next.view === 'settings' && settingsSaveDepth > 0) {
       syncServiceProfileMetadata();
     }
@@ -746,12 +770,12 @@ function updateStreamingText(previous, next) {
     const current = active?.threads?.[currentMode];
     if (!active || active.id !== next.session?.id || active.activeMode !== next.session?.activeMode || current?.status !== 'streaming') return null;
     // 历史列表和会话落盘时间不影响当前解释面板，也不应打断点击。
-    return JSON.stringify({ ...value, history: null, session: { ...active, updatedAt: null, threads: { ...active.threads, [currentMode]: {
+    return { ...value, history: null, session: { ...active, updatedAt: null, lastActivityAt: null, threads: { ...active.threads, [currentMode]: {
       ...current, messages: current.messages.map(message => message.role === 'assistant' && message.status === 'streaming' ? { ...message, content: null } : message),
-    } } } });
+    } } } };
   }
   const before = structure(previous);
-  if (before === null || before !== structure(next)) return false;
+  if (before === null || !sameContent(before, structure(next))) return false;
   // 按住控件时先保留布局，松开并完成 click 后补绘，避免新增段落把控件推走。
   if (pressedAnswerControl?.isConnected) { deferredAnswerUpdate = true; return true; }
   const messages = thread().messages;
@@ -761,9 +785,11 @@ function updateStreamingText(previous, next) {
   const atBottom = body && body.scrollHeight - body.clientHeight - body.scrollTop < 36;
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index];
+    // 上面的结构检查已确认只有生成中的正文可能变化，旧回答和复制按钮保持原样。
+    if (message.role !== 'assistant' || message.status !== 'streaming') continue;
     const content = message.content || '';
     const text = nodes[index].querySelector('.message-content');
-    if (message.role === 'assistant' && message.content) renderAnswer(text, message.content);
+    if (message.content) renderAnswer(text, message.content);
     else if (text.textContent !== content) text.textContent = content;
     if (message.content) nodes[index].querySelector('.stream-status')?.remove();
     const copy = nodes[index].querySelector('[data-copy-answer]');
@@ -839,7 +865,7 @@ function render() {
   const key = ['explain', 'preview', 'context'].includes(view) ? `${view}:${session()?.id || ''}:${view === 'explain' ? mode() : ''}` : view;
   const saved = key === renderedKey ? snapshot() : null;
   // 同一布局重绘优先读取当前 DOM，滚动事件可能还在派发队列中。
-  const anchor = resizeReadingAnchor || (saved && layoutViewport === `${window.innerWidth}:${window.innerHeight}`
+  const anchor = pendingResizeAnchor() || (saved && layoutViewport === `${window.innerWidth}:${window.innerHeight}`
     ? captureReadingAnchor() : transitionAnchor || readingAnchor);
   const panel = el('main', { class: `panel${view === 'explain' && session() ? ' explain-panel' : ''}${renderedKey ? '' : ' is-entering'}` }, header(view));
   const body = el('section', { class: `panel-body${view === 'settings' ? ' settings-body' : ''}${view === 'paste' ? ' recognition-body' : view === 'preview' ? ' recognition-preview' : ''}`, 'data-scroll': 'body', 'aria-label': view === 'explain' ? '解释会话' : 'PickGloss内容' });
@@ -852,10 +878,12 @@ function render() {
   panel.append(body);
   if (view === 'explain' && session()) panel.append(composer());
   panel.append(footer(view));
-  const globalError = errors.get('global') || (statusErrorKey() !== dismissedStatusError ? state.status?.error : '');
+  const missingImage = state.session?.imageVersion && !state.session.imageData;
+  const globalError = errors.get('global') || (missingImage ? '截图暂时无法加载。' : statusErrorKey() !== dismissedStatusError ? state.status?.error : '');
   if (globalError) panel.append(el('div', { class: 'global-error', role: 'alert' },
     el('span', {}, globalError),
-    button('关闭提示', () => { errors.delete('global'); dismissedStatusError = statusErrorKey(); render(); }, { icon: 'close', iconOnly: true, class: 'icon-button' })));
+    missingImage ? button('重试加载截图', () => stateReceiver.refresh(), { icon: 'retry', iconOnly: true, class: 'icon-button' })
+      : button('关闭提示', () => { errors.delete('global'); dismissedStatusError = statusErrorKey(); render(); }, { icon: 'close', iconOnly: true, class: 'icon-button' })));
   if (state.status?.nativeRoundedFrame) panel.append(nativePinFrame());
   root.replaceChildren(panel);
   syncWindowLayout();
@@ -2361,7 +2389,7 @@ function renderMenu() {
 function renderCapture() {
   const id = state.capture?.id || null;
   const preview = state.capture?.imageData;
-  const incoming = typeof preview === 'string' && /^data:image\/(?:png|jpeg);base64,[A-Za-z0-9+/=\r\n]+$/.test(preview) ? preview : '';
+  const incoming = preview === captureImage || (typeof preview === 'string' && /^data:image\/(?:png|jpeg);base64,[A-Za-z0-9+/=\r\n]+$/.test(preview)) ? preview : '';
   const data = incoming || (id && id === captureId ? captureImage : '');
   if (captureId === id && captureImage === data && root.querySelector('.capture-surface')) {
     const saved = state.settings?.prefs?.screenshotTranslation;
@@ -2504,10 +2532,14 @@ document.addEventListener('pointerdown', event => {
   if (control && (control.closest('.message.assistant') || control.title === '停止' || control.title === '停止回答')) pressedAnswerControl = control;
 });
 function finishAnswerPointer() {
+  const control = pressedAnswerControl;
   pressedAnswerControl = null;
   if (deferredAnswerUpdate) {
     deferredAnswerUpdate = false;
-    setTimeout(() => render(), 0);
+    // 等待 click 结束。若它已触发重绘，旧控件的补绘不能再替换新会话的输入框。
+    setTimeout(() => {
+      if (control?.isConnected && !updateStreamingText(state, state)) render();
+    }, 0);
   }
 }
 document.addEventListener('pointerup', finishAnswerPointer);
@@ -2561,6 +2593,12 @@ window.addEventListener('pagehide', () => {
   if (typeof unsubscribeQuit === 'function') unsubscribeQuit();
 });
 
+function showStateFailure(error) {
+  state = null;
+  root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, 'PickGloss暂时无法打开'), el('p', { role: 'alert' }, error || '没有取得应用状态。'), button('重试', bootstrap, { class: 'primary' })));
+  root.setAttribute('aria-busy', 'false');
+}
+
 async function bootstrap() {
   if (!window.pickgloss?.invoke || !window.pickgloss?.onState) {
     root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, '无法连接PickGloss'), el('p', {}, '请从桌面应用打开此窗口。')));
@@ -2569,14 +2607,12 @@ async function bootstrap() {
   }
   if (typeof unsubscribe === 'function') unsubscribe();
   if (typeof unsubscribeQuit === 'function') unsubscribeQuit();
-  unsubscribe = window.pickgloss.onState(receive);
+  stateReceiver = createStateReceiver({ apply: receive, current: () => state, unavailable: showStateFailure,
+    bootstrap: payload => call('bootstrap', payload, { render: false }) });
+  unsubscribe = window.pickgloss.onState(stateReceiver.receive);
   unsubscribeQuit = window.pickgloss.onBeforeQuit?.(options => flushDraft(options));
-  const result = await call('bootstrap', {}, { render: false });
-  if (result.ok && result.value) receive(result.value);
-  else if (!state) {
-    root.replaceChildren(el('main', { class: 'app-failure' }, el('h1', {}, 'PickGloss暂时无法打开'), el('p', { role: 'alert' }, result.error || '没有取得应用状态。'), button('重试', bootstrap, { class: 'primary' })));
-    root.setAttribute('aria-busy', 'false');
-  }
+  const result = await stateReceiver.refresh({ subscribed: true });
+  if ((!result.ok || !result.value) && !state) showStateFailure(result.error);
 }
 
 void bootstrap();

@@ -19,6 +19,7 @@ const { createScreenCapture } = require('./screen-capture.cjs');
 const { sourceForRegion } = require('./translation-source.cjs');
 const { createTranslationTracker } = require('./translation-tracker.cjs');
 const { createOrbController } = require('./orb-controller.cjs');
+const { createSurfaceDelivery } = require('./surface-state.cjs');
 const { panelResizeBounds, validResizePayload } = require('./panel-resize.cjs');
 const { can } = require('../core/action-catalog.cjs');
 
@@ -58,7 +59,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
   const programmedSizes = new WeakMap();
   const windowMaterials = new WeakMap();
   const windowAppearances = new WeakMap(), windowAccentColors = new WeakMap();
-  const deliveredCaptureIds = new WeakMap();
+  const delivery = createSurfaceDelivery();
   let captureReadyTimer = null;
   let translationPlacement = null;
   let captureReader = null;
@@ -79,31 +80,33 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
     return kind && event.senderFrame === event.sender.mainFrame && event.senderFrame.url.startsWith(htmlUrl + '?') ? kind : null;
   }
 
-  function surfaceState(kind, win, state, forceImage = false) {
-    if (kind === 'translation' || kind === 'translation-overlay') return { ...state,
-      status: kind === 'translation' ? { ...state.status, appearanceMaterial: windowMaterials.get(win) || 'solid', nativeRoundedFrame: false } : state.status,
-      session: null, history: [], capture: null };
-    state = { ...state, translation: null };
-    if (kind === 'selection') return { ...state, capture: null, selectionEntry, contextSelectionPrompt: Boolean(contextSelectionTarget) };
-    if (kind !== 'capture') return { ...state, capture: null };
-    const image = captureState();
-    if (!image) { deliveredCaptureIds.delete(win.webContents); return { ...state, capture: null }; }
-    if (!forceImage && deliveredCaptureIds.get(win.webContents) === image.id) {
-      return { ...state, capture: { id: image.id, mode: image.mode, width: image.width, height: image.height } };
-    }
-    deliveredCaptureIds.set(win.webContents, image.id);
-    return { ...state, capture: image };
+  function deliverState(kind, win, state, options) {
+    return delivery.deliver(kind, win.webContents, state, {
+      selectionEntry, contextSelectionPrompt: Boolean(contextSelectionTarget),
+      material: windowMaterials.get(win), capture: kind === 'capture' ? captureState() : null,
+    }, options);
   }
 
-  function stateFor(event, state) {
+  function rememberState(state) {
+    // 划词入口与框选还会单独更新。让它们基于最近的快照，避免启动回执与广播乱序。
+    if (state.stateRevision < lastState?.stateRevision) return lastState;
+    lastState = { ...state, capture: null };
+    return lastState;
+  }
+
+  function stateFor(event, state, { subscribed = false } = {}) {
     const kind = surfaceFor(event), win = windows.get(kind);
-    return win ? surfaceState(kind, win, state, true) : { ...state, capture: null };
+    if (!win) return null;
+    const current = rememberState(state);
+    return deliverState(kind, win, current, { bootstrap: true, subscribed });
   }
 
-  function broadcast(state) {
-    // 内存中只保留状态元数据，整屏图像仅归本次截图所有。
-    lastState = { ...state, capture: state.capture ? { id: state.capture.id, mode: state.capture.mode, width: state.capture.width, height: state.capture.height } : null };
-    for (const [kind, win] of windows) if (!win.isDestroyed() && !win.webContents.isLoading()) win.webContents.send('pickgloss:state', surfaceState(kind, win, state));
+  function broadcast(state, changedReply) {
+    const current = rememberState(state);
+    if (state.stateRevision !== current.stateRevision) changedReply = null;
+    for (const [kind, win] of windows) if (!win.isDestroyed() && !win.webContents.isLoading()) {
+      deliverState(kind, win, current, { changedReply });
+    }
   }
 
   function setWindowBounds(win, bounds) {
@@ -397,7 +400,8 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
     win.webContents.on('will-navigate', event => event.preventDefault());
     win.webContents.on('will-attach-webview', event => event.preventDefault());
     win.on('closed', () => {if(windows.get(kind)===win)windows.delete(kind); if (animation?.win === win) stopAnimation(); if (kind === 'orb') { orbDrag = null; orbController?.dispose(); orbController = null; }});
-    win.webContents.on('did-finish-load', () => { if (lastState && !win.isDestroyed()) win.webContents.send('pickgloss:state', surfaceState(kind, win, lastState)); });
+    win.webContents.on('did-start-navigation', () => delivery.reset(win.webContents));
+    win.webContents.on('did-finish-load', () => { if (lastState && !win.isDestroyed()) deliverState(kind, win, lastState); });
     win.webContents.on('render-process-gone', () => {
       if(kind==='capture')cancelCapture();
       if(kind==='translation' || kind==='translation-overlay') {
@@ -587,7 +591,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
     const show = () => {
       if (pending !== expected) return;
       win.setBounds(placeSelectionEntry(point, {width:34,height:34}, screen.getDisplayNearestPoint(point).workArea));
-      if (lastState) win.webContents.send('pickgloss:state', surfaceState('selection', win, lastState));
+      if (lastState) deliverState('selection', win, lastState);
       win.showInactive();
     };
     if (win.webContents.isLoading()) win.webContents.once('did-finish-load', show); else show();
@@ -1040,7 +1044,7 @@ function createDesktop({ onAction, onSelection, onSelectionContext, onContextSel
       const point = screen.getCursorScreenPoint();
       win.setBounds(placeSelectionEntry(point, { width: 286, height: 48 }, screen.getDisplayNearestPoint(point).workArea));
       win.setIgnoreMouseEvents?.(true);
-      if (lastState) win.webContents.send('pickgloss:state', surfaceState('selection', win, lastState));
+      if (lastState) deliverState('selection', win, lastState);
       win.showInactive();
       windows.get('panel')?.hide();
       contextPromptTimer = setTimeout(() => { if (contextSelectionTarget) win.hide(); }, 3500);

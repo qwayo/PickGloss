@@ -173,25 +173,160 @@ test('只有新增解释或追问推动排序，收藏、改名、草稿、模�
   assert.equal(viewed.lastActivityAt, started.lastActivityAt);
 });
 
-async function mainHarness(store, stream) {
+async function mainHarness(store, stream, schedule) {
   const codePath = path.join(__dirname, '../../src/main.cjs');
-  const broadcasts = [], timers = new Set();
-  const desktop = { broadcast: value => broadcasts.push(value), captureState: () => null, openPanel() {}, hidePanel() {} };
+  const broadcasts = [], changes = [], timers = new Set();
+  let queries = 0;
+  const desktop = { broadcast(value, changed) { broadcasts.push(value); changes.push(changed); },
+    captureState: () => null, openPanel() {}, hidePanel() {} };
   const electron = { app: { setPath() {}, getPath: () => '隔离测试目录', setName() {}, setAppUserModelId() {}, requestSingleInstanceLock: () => true,
     on() {}, whenReady: () => new Promise(() => {}) }, net: { fetch: () => assert.fail('历史操作不能调用网络') } };
-  const context = { require: name => name === 'electron' ? electron : name === './core/provider.cjs' ? {
+  const context = { require: name => name === 'electron' ? electron : name === './core/history.cjs' ? {
+    historyEntry, queryHistory: (...args) => { queries++; return queryHistory(...args); },
+  } : name === './core/provider.cjs' ? {
     ...require('../../src/core/provider.cjs'), streamCompletion: stream || (async ({ onDelta }) => onDelta('隔离模型回答')),
   } : name.startsWith('./') ? require(path.join(path.dirname(codePath), name)) : require(name),
   process: { argv: [], env: {}, pid: 1 }, structuredClone, AbortController,
-  setTimeout: (fn, ms) => { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timers.add(timer); return timer; }, clearTimeout,
+  setTimeout: schedule || ((fn, ms) => { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timers.add(timer); return timer; }),
+  clearTimeout: schedule?.cancel || clearTimeout,
   auditStore: store, auditDesktop: desktop };
   vm.createContext(context);
   vm.runInContext(await fs.readFile(codePath, 'utf8') + `
     store=auditStore; desktop=auditDesktop; settings={};
-    globalThis.audit={handle,state,startRequest,persist,cache,jobs};
+    globalThis.audit={handle,state,emit,scheduleEmit,invalidateHistory,startRequest,persist,cache,jobs};
   `, context);
-  return { ...context.audit, broadcasts, dispose() { for (const timer of timers) clearTimeout(timer); } };
+  return { ...context.audit, broadcasts, changes, queries: () => queries, dispose() { for (const timer of timers) clearTimeout(timer); } };
 }
+
+for (const ending of ['正常结束', '末次写入失败', '末段混入其他更新']) test(`同一回答连续正文精简推送，${ending}时保留完整终态`, async t => {
+  const { store } = await setup();
+  await store.saveSettings({ text: { baseUrl: 'http://127.0.0.1:1234/v1', model: '隔离模型' } });
+  const record = await store.createSession({ text: '会话', context: '上下文' });
+  if (ending === '末次写入失败') {
+    const save = store.updateSession;
+    store.updateSession = async (id, value) => {
+      if (value.threads.context.status === 'done') throw Error('隔离写入失败');
+      return save(id, value);
+    };
+  }
+  let tick, ready, finish;
+  const started = new Promise(resolve => { ready = resolve; });
+  const schedule = (fn, ms) => { assert.equal(ms, 45); assert.ok(!tick); tick = fn; return 1; };
+  schedule.cancel = id => { assert.equal(id, 1); tick = null; };
+  const app = await mainHarness(store, ({ onDelta }) => new Promise(resolve => { ready(onDelta); finish = resolve; }), schedule);
+  t.after(() => app.dispose());
+  const flush = async () => {
+    const fn = tick; tick = null;
+    const count = app.broadcasts.length;
+    fn(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.broadcasts.length, count + 1);
+    return app.changes.at(-1);
+  };
+  await app.handle('open-session', { id: record.id });
+  await app.startRequest({ id: record.id, mode: 'context' }, '继续');
+  const job = [...app.jobs.values()][0];
+  const append = await Promise.race([started, job.promise.then(() => null)]);
+  assert.equal(typeof append, 'function');
+  append('首段');
+  assert.equal(await flush(), null, '开始状态和首段在同一批');
+  append('甲'); append('乙');
+  const changed = await flush();
+  assert.equal(changed.content, '首段甲乙');
+  assert.equal(changed, app.broadcasts.at(-1).session.threads.context.messages.at(-1));
+  append('丙'); app.scheduleEmit(); append('丁');
+  assert.equal(await flush(), null);
+  append('戊'); app.scheduleEmit({ id: '其他回答' });
+  assert.equal(await flush(), null);
+  const count = app.broadcasts.length;
+  append('己');
+  if (ending === '末段混入其他更新') app.scheduleEmit();
+  finish(); await job.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  if (ending === '末段混入其他更新') {
+    assert.equal(app.broadcasts.length, count, '混合更新仍按原计划合并');
+    assert.equal(await flush(), null);
+  } else {
+    assert.equal(tick, null, '最后一批纯正文与终态一次送出，不再等待定时器');
+    assert.equal(app.changes.at(-1), undefined);
+  }
+  assert.equal(app.broadcasts.length, count + 1);
+  const last = app.broadcasts.at(-1).session.threads.context;
+  assert.equal(last.status, 'done');
+  assert.equal(last.messages.at(-1).content, '首段甲乙丙丁戊己');
+  if (ending === '末次写入失败') assert.match(app.broadcasts.at(-1).status.error, /会话暂未写入磁盘/);
+});
+
+test('全量广播遇到读取失败后，下一帧正文必须带上最新搜索状态及失败提示', async t => {
+  const { store } = await setup();
+  const record = await store.createSession({ text: '新词', context: '所在句' });
+  const app = await mainHarness(store); t.after(() => app.dispose());
+  await app.handle('open-session', { id: record.id });
+  const thread = app.cache.get(record.id).threads.context;
+  const reply = { role: 'assistant', status: 'streaming', content: '', search: { status: 'searching' } };
+  thread.status = 'streaming'; thread.messages.push(reply);
+  await app.emit();
+  const count = app.broadcasts.length;
+  reply.search = { status: 'complete', sources: ['引用'] };
+  const original = store.listSessions;
+  store.listSessions = async () => { throw Error('读取失败'); };
+  app.invalidateHistory();
+  await app.emit();
+  assert.equal(app.broadcasts.length, count);
+  store.listSessions = original;
+  reply.content = '最新正文';
+  await app.emit(reply);
+  assert.equal(app.changes.at(-1), null);
+  const recovered = app.broadcasts.at(-1);
+  assert.match(recovered.status.error, /本地数据读取失败/);
+  assert.equal(recovered.session.threads.context.messages.at(-1).search.status, 'complete');
+  await app.emit(reply);
+  assert.equal(app.changes.at(-1), reply);
+});
+
+test('只有历史页查询列表，解释推送与其他页面保留筛选条件并可重入检索', async t => {
+  const { store } = await setup();
+  const record = await store.createSession({ text: '完整材料', saved: true });
+  const app = await mainHarness(store); t.after(() => app.dispose());
+  await app.handle('search-history', { query: '更新后的标题', savedOnly: true });
+  await app.handle('open-session', { id: record.id });
+  for (let i = 0; i < 100; i++) await app.emit();
+  await app.handle('rename-session', { id: record.id, title: '更新后的标题' });
+  for (const view of ['paste', 'settings', 'context', 'preview', 'explain']) {
+    await app.handle('navigate', { view });
+    const state = await app.handle('bootstrap');
+    assert.equal(state.history.length, 0);
+    assert.equal(state.historyQuery, '更新后的标题');
+    assert.equal(state.historySavedOnly, true);
+    assert.equal(state.session.id, record.id);
+  }
+  assert.equal(app.queries(), 0);
+  assert.ok(app.broadcasts.every(state => state.history.length === 0));
+  await app.handle('open-history');
+  assert.equal(app.queries(), 1);
+  assert.deepEqual(app.broadcasts.at(-1).history.map(entry => entry.id), [record.id]);
+  await app.handle('search-history', { query: '没有匹配项' });
+  assert.equal(app.broadcasts.at(-1).history.length, 0);
+});
+
+test('跳过列表查询仍等待存储加载，加载失败可重试，切页以加载完成时的视图为准', async t => {
+  const { store } = await setup();
+  const record = await store.createSession({ text: '延迟加载' });
+  const original = store.listSessions.bind(store);
+  const app = await mainHarness(store); t.after(() => app.dispose());
+  store.listSessions = async () => { throw Error('模拟读取失败'); };
+  await assert.rejects(app.handle('bootstrap'), /模拟读取失败/);
+  let resolveLoading;
+  const loading = new Promise(resolve => { resolveLoading = resolve; });
+  store.listSessions = () => loading;
+  const bootstrap = app.handle('bootstrap');
+  const navigate = app.handle('navigate', { view: 'history' });
+  store.listSessions = original;
+  resolveLoading([]);
+  await navigate;
+  const state = await bootstrap;
+  assert.equal(state.view, 'history');
+  assert.equal(state.history[0].id, record.id);
+});
 
 test('主进程刷新与重新进入历史均能发现还原目录，标题、截图和各模式历史可继续打开', async t => {
   const fixture = await setup();
@@ -235,7 +370,37 @@ test('真实主进程请求生命周期中改名，后续流式保存不覆盖�
   assert.equal(loaded.threads.independent.messages.at(-1).content, '开始回答，完成回答');
   await app.handle('open-session', { id: session.id }); assert.equal(requests, 1);
   await app.handle('search-history', { query: '完成回答', savedOnly: false });
+  assert.equal((await app.state()).history.length, 0, '解释页只保留检索条件');
+  await app.handle('open-history');
   assert.equal((await app.state()).history.length, 1);
+});
+
+test('截图会话改名和保存草稿后，面板与下一次识图请求仍使用原图', async t => {
+  const { store } = await setup();
+  await store.saveSettings({ vision: { baseUrl: 'http://127.0.0.1:1234/v1', model: '隔离识图模型' } });
+  const received = [];
+  const app = await mainHarness(store, async ({ messages, onDelta }) => {
+    for (const message of messages) if (Array.isArray(message.content)) {
+      for (const part of message.content) if (part.type === 'image_url') received.push(part.image_url.url);
+    }
+    onDelta('虚构图像说明');
+  });
+  t.after(() => app.dispose());
+  const { id } = await store.createSession({ kind: 'image', imageData });
+  await app.handle('open-session', { id });
+  await app.handle('rename-session', { id, title: '已改名' });
+  await app.handle('set-draft', { id, mode: 'visual', draft: '请解释' });
+  const current = (await app.state()).session;
+  assert.equal(current.imageData, imageData);
+  assert.equal(current.threads.visual.draft, '请解释');
+  await app.startRequest({ id, mode: 'visual' }, '请解释');
+  await Promise.all([...app.jobs.values()].map(job => job.promise));
+  assert.deepEqual(received, [imageData]);
+  assert.equal((await app.state()).session.imageData, imageData);
+  const saved = await store.getSession(id);
+  assert.equal(saved.title, '已改名');
+  assert.equal(saved.imageData, imageData);
+  assert.equal(saved.threads.visual.status, 'done');
 });
 
 test('生成中的截图会话移入回收目录前完成停止，恢复后保留截图、回答与草稿', async t => {

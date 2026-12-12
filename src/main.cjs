@@ -72,7 +72,9 @@ let settingsSection = 'service';
 let shortcuts, pinFeedback = null;
 let orbActivationWork = Promise.resolve();
 let pinned = false, wide = false, quitting = false, readyToExit = false, emitTimer;
+let pendingReply = null, needsFullState = false;
 let historyCache = [], historyDirty = true;
+let stateRevision = 0;
 let historyRevision = 0, historyLoad = null, historyQuery = '', historySavedOnly = false, historyOpenId = 0;
 const cache = new Map(), jobs = new Map();
 let translation = null, translationJob = null, captureMode = 'explain';
@@ -112,7 +114,7 @@ function requireVerificationLocalService(config) {
 async function persist(value) {
   // 标题通过独立字段更新，后台流式保存不能用旧快照覆盖已经改好的标题。
   const { imageData, id, title, createdAt, updatedAt, lastActivityAt, ...changes } = value;
-  const saved = await store.updateSession(id, structuredClone(changes));
+  const saved = await store.updateSession(id, structuredClone(changes), { returnImage: false });
   if (saved) {
     value.updatedAt = saved.updatedAt; value.lastActivityAt = saved.lastActivityAt;
     rememberHistory(saved);
@@ -160,7 +162,9 @@ async function loadHistory() {
 }
 async function state() {
   await loadHistory();
-  return { view, session: active() || null, history: queryHistory(historyCache, { query: historyQuery, savedOnly: historySavedOnly }),
+  // 加载仍检查本地数据。只有历史页需要对全库筛选、排序和构造展示条目。
+  const history = view === 'history' ? queryHistory(historyCache, { query: historyQuery, savedOnly: historySavedOnly }) : [];
+  return { stateRevision: ++stateRevision, view, session: active() || null, history,
     historyQuery, historySavedOnly, historyOpenId, settings, settingsSection,
     updateCheck: updateCheck?.snapshot() ?? null, startupSwitchAvailable,
     serviceCatalog: { models: MODEL_PROVIDERS, search: SEARCH_PROVIDERS, ocr: OCR_PROVIDERS },
@@ -187,9 +191,17 @@ function syncLoginItem({ enabled, switching = false } = {}) {
   startupOperation = task.catch(() => {});
   return task;
 }
-async function emit() {
+async function emit(changedReply) {
   if (!desktop || !store || quitting) return;
-  try { desktop.broadcast(await state()); } catch { status.error = '本地数据读取失败，原文件已保留。'; }
+  try {
+    const snapshot = await state();
+    desktop.broadcast(snapshot, needsFullState ? null : changedReply);
+    needsFullState = false;
+  } catch {
+    // 某次完整更新没有送达时，下一批正文也必须带齐状态和错误提示。
+    needsFullState = true;
+    status.error = '本地数据读取失败，原文件已保留。';
+  }
 }
 function currentTranslation(id) {
   if (!translation || translation.id !== id) throw new Error('此截图翻译已关闭或更新，请重新框选。');
@@ -271,7 +283,19 @@ function startScreenshotTranslation(imageData, placement, input, recognitionMode
     }
   })();
 }
-function scheduleEmit() { if (!emitTimer) emitTimer = setTimeout(() => { emitTimer = null; void emit(); }, 45); }
+function scheduleEmit(reply = null) {
+  // 只有整批事件都来自同一条回答的正文时，才允许窗口省略未变化的字段。
+  if (emitTimer) {
+    if (pendingReply !== reply) pendingReply = null;
+    return;
+  }
+  pendingReply = reply;
+  emitTimer = setTimeout(() => {
+    const changed = pendingReply;
+    emitTimer = pendingReply = null;
+    void emit(changed);
+  }, 45);
+}
 
 async function selectSession(id) {
   const loaded = cache.get(id) || await store.getSession(id);
@@ -334,7 +358,7 @@ async function startRequest(target, question = '', options = {}) {
       try {await persist(s);} catch {throw new Error('本地保存失败，本次请求尚未发送。');}
       const request = {config,messages,signal:abort.signal,fetchImpl:(...args)=>net.fetch(...args),onDelta:delta=>{
         if(abort.signal.aborted||cache.get(s.id)!==s)return;
-        reply.content+=delta;scheduleEmit();
+        reply.content+=delta;scheduleEmit(reply);
         if(Date.now()-lastSave>2000){lastSave=Date.now();void persist(s).catch(()=>{status.error='会话暂未写入磁盘，请检查本机剩余空间。';scheduleEmit();});}
       }};
       if (useSearch) await streamSearchedAnswer({ ...request, session:snapshot,mode,question,searchConfig:configs.search,
@@ -353,7 +377,12 @@ async function startRequest(target, question = '', options = {}) {
     } finally {
       jobs.delete(key);
       try {await persist(s);} catch {status.error='会话暂未写入磁盘，当前内容仍在内存中。';}
-      scheduleEmit();
+      // 只提前本回答尚未发出的最后一批，混合事件仍按原计划合并。
+      if (emitTimer && pendingReply === reply) {
+        clearTimeout(emitTimer);
+        emitTimer = pendingReply = null;
+        void emit();
+      } else scheduleEmit();
     }
   })();
 }
@@ -496,7 +525,7 @@ const handlers = {
   },
   'rename-session': async payload => {
     const title = text(payload.title, 200, '会话标题', false).trim();
-    const saved = await store.updateSession(payload.id, { title });
+    const saved = await store.updateSession(payload.id, { title }, { returnImage: false });
     const cached = cache.get(saved.id);
     if (cached) { cached.title = saved.title; cached.updatedAt = saved.updatedAt; cached.lastActivityAt = saved.lastActivityAt; }
     rememberHistory(saved);
@@ -846,7 +875,7 @@ async function start() {
     try{
       let value=await handle(action,payload);
       if(action==='bootstrap') {
-        if(desktop.stateFor)value=await desktop.stateFor(event,value);
+        if(desktop.stateFor)value=await desktop.stateFor(event,value,{ subscribed: payload?.subscribed === true });
         smokeBridge?.resolve(true);
       }
       return{ok:true,value};
@@ -882,7 +911,7 @@ async function start() {
 }
 
 async function quit() {
-  if(quitting)return;quitting=true;clearTimeout(emitTimer);emitTimer=null;
+  if(quitting)return;quitting=true;clearTimeout(emitTimer);emitTimer=pendingReply=null;
   let draftsSaved = true;
   try { if(desktop)draftsSaved = await desktop.flushDrafts(); }
   catch { draftsSaved = false; }

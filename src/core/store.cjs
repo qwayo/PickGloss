@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { LIMITS, MODES, failure, string, uuid, png } = require('./validation.cjs');
+const { LIMITS, MODES, failure, string, uuid, png, pngBytes } = require('./validation.cjs');
 const { normalizeConfig } = require('./provider.cjs');
 const { historyEntry } = require('./history.cjs');
 const { defaultAppearance, appearanceShape, defaultWindowGeometry, windowGeometryShape } = require('./appearance.cjs');
@@ -368,7 +368,8 @@ function createStore({ directory, encrypt, decrypt, trash } = {}) {
     return result;
   }
 
-  async function readSession(id, { includeImage = true } = {}) {
+  // 列表只查文件元数据。打开和更新都读取并校验原图，调用方需要图像时才编码。
+  async function readSession(id, { image = 'data' } = {}) {
     const canonical = uuid(id);
     const folder = path.join(sessionsRoot, canonical);
     try {
@@ -382,9 +383,10 @@ function createStore({ directory, encrypt, decrypt, trash } = {}) {
         const imagePath = path.join(folder, 'crop.png');
         const imageStat = await fs.lstat(imagePath);
         if (!imageStat.isFile() || imageStat.isSymbolicLink() || imageStat.size < 33 || imageStat.size > LIMITS.imageBytes) throw failure('DATA_CORRUPT', '解释会话截图数据无效。');
-        if (includeImage) {
-          session.imageData = `data:image/png;base64,${(await fs.readFile(imagePath)).toString('base64')}`;
-          try { png(session.imageData); } catch { throw failure('DATA_CORRUPT', '解释会话截图数据已损坏。'); }
+        if (image !== 'metadata') {
+          const bytes = await fs.readFile(imagePath);
+          try { pngBytes(bytes); } catch { throw failure('DATA_CORRUPT', '解释会话截图数据已损坏。'); }
+          if (image === 'data') session.imageData = `data:image/png;base64,${bytes.toString('base64')}`;
         }
       }
       return session;
@@ -535,7 +537,7 @@ function createStore({ directory, encrypt, decrypt, trash } = {}) {
         const reads = await Promise.allSettled(Array.from({ length: Math.min(12, candidates.length) }, async () => {
           while (cursor < candidates.length) {
             const index = cursor++;
-            result[index] = historyEntry(await readSession(candidates[index].name, { includeImage: false }));
+            result[index] = historyEntry(await readSession(candidates[index].name, { image: 'metadata' }));
           }
         }));
         const failed = reads.find(result => result.status === 'rejected');
@@ -543,10 +545,10 @@ function createStore({ directory, encrypt, decrypt, trash } = {}) {
         return result.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt) || a.id.localeCompare(b.id));
       });
     },
-    updateSession(id, changes) {
+    updateSession(id, changes, { returnImage = true } = {}) {
       return run(async () => {
         object(changes, '会话更新');
-        const old = await readSession(id);
+        const old = await readSession(id, { image: 'validate' });
         const merged = { ...old, source: { ...old.source }, threads: structuredClone(old.threads) };
         for (const key of ['title', 'text', 'context', 'contextPending', 'contextOrigin', 'contextReason', 'note', 'saved', 'activeMode', 'webSearchEnabled']) if (changes[key] !== undefined) merged[key] = changes[key];
         if (changes.source !== undefined) merged.source = { ...old.source, ...object(changes.source, '来源') };
@@ -562,7 +564,7 @@ function createStore({ directory, encrypt, decrypt, trash } = {}) {
         });
         if (newActivity) session.lastActivityAt = new Date(Math.max(Date.parse(session.updatedAt), Date.parse(old.lastActivityAt) + 1)).toISOString();
         await atomic(path.join(sessionsRoot, uuid(id), 'session.json'), JSON.stringify(session, null, 2));
-        return readSession(id);
+        return readSession(id, { image: returnImage ? 'data' : 'validate' });
       });
     },
     deleteSession(id) {

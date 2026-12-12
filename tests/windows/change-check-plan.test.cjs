@@ -14,7 +14,8 @@ test('改动选择：专项、共享依赖与版本打包边界', () => {
   assert.deepEqual(ids(['src/core/history.cjs']), ['ui', 'history']);
   assert.deepEqual(ids(['src/renderer/settings-autosave.js']), ['ui', 'settings']);
   assert.deepEqual(ids(['src/renderer/translation.js']), ['ui', 'translation']);
-  for (const file of ['src/renderer/app.js', 'src/renderer/styles.css', 'src/preload.cjs', 'src/core/store.cjs', 'scripts/check-changes.cjs']) {
+  for (const file of ['src/renderer/app.js', 'src/renderer/styles.css', 'src/renderer/state-receiver.mjs', 'src/windows/surface-state.cjs',
+    'src/preload.cjs', 'src/core/store.cjs', 'scripts/check-changes.cjs']) {
     assert.deepEqual(ids([file]), ['ui', 'settings', 'history', 'translation'], file);
   }
   for (const file of ['package.json', 'package-lock.json', 'scripts/verify-package.cjs', 'scripts/build-native.cjs',
@@ -57,6 +58,7 @@ test('能力边界：隐藏检查不会声称获焦或 OCR 已通过，交互入
   assert.equal(hidden.uncovered.length, 2);
   assert.ok(hidden.steps.some(step => step.args.includes('--ui-only')));
   assert.ok(hidden.steps.some(step => step.args.includes('--normal-motion')));
+  assert.ok(hidden.steps.some(step => step.args.includes('--normal-motion') && step.args.includes('--late-client') && step.args.includes('--anchor-only')));
   assert.ok(hidden.steps.some(step => step.args.includes('--reduced-motion') && step.args.includes('--anchor-only')));
   assert.ok(hidden.steps.every(step => !step.args.includes('--visible') && !step.args.includes('--native-ocr')));
   const local = buildSteps(selected, { output: '隔离报告', interactive: true, ocr: true });

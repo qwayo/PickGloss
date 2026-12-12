@@ -83,6 +83,63 @@ test('各文字和 PNG 上限恰好允许，超过一单位时拒绝且不发请
   assert.equal(requests, 1);
 });
 
+test('截图输入的长度、头部和 Base64 规范校验与完整解码后回编码一致', () => {
+  const { png, checkPng, pngBytes } = require('../../src/core/validation.cjs');
+  const prefix = 'data:image/png;base64,';
+  const raw = Buffer.from(imageData.slice(prefix.length), 'base64');
+  const check = encoded => {
+    const bytes = Buffer.from(encoded, 'base64');
+    const valid = bytes.length >= 33 && bytes.toString('base64') === encoded;
+    const url = prefix + encoded;
+    if (valid) {
+      assert.doesNotThrow(() => checkPng(url));
+      assert.deepEqual(png(url), bytes);
+    } else {
+      assert.throws(() => checkPng(url), { code: 'INVALID_IMAGE' });
+      assert.throws(() => png(url), { code: 'INVALID_IMAGE' });
+    }
+  };
+  // 有效头部保持不变，遍历末组中可能包含填充位的每一种取值。
+  for (const length of [31, 32, 33, 34, 35, 36]) {
+    const encoded = raw.subarray(0, length).toString('base64');
+    const end = encoded.replace(/=+$/, '').length - 1;
+    for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/') {
+      check(encoded.slice(0, end) + c + encoded.slice(end + 1));
+    }
+    check(encoded.replace(/=+$/, ''));
+    check(encoded + '=');
+  }
+  const text = raw.toString('base64');
+  for (const c of [' ', '\n', '=', '?', '-']) check(text.slice(0, 48) + c + text.slice(49));
+  for (const offset of [0, 12, 16, 20]) {
+    const bad = Buffer.from(raw);
+    bad.writeUInt32BE(0, offset);
+    assert.throws(() => pngBytes(bad), { code: 'INVALID_IMAGE' });
+    assert.throws(() => checkPng(prefix + bad.toString('base64')), { code: 'INVALID_IMAGE' });
+  }
+});
+
+test('截图组装拒绝非规范编码，发送前重新校验已经构造好的消息', async () => {
+  const input = session();
+  const nonCanonical = imageData.slice(0, -2) + 'J=';
+  const decode = url => Buffer.from(url.split(',')[1], 'base64');
+  assert.deepEqual(decode(nonCanonical), decode(imageData));
+  assert.throws(() => buildMessages({ ...input, imageData: nonCanonical }, 'visual'), { code: 'INVALID_IMAGE' });
+  const messages = buildMessages(input, 'visual');
+  const image = messages.find(message => Array.isArray(message.content)).content.find(p => p.type === 'image_url');
+  assert.equal(image.image_url.url, imageData);
+  let requests = 0;
+  const fetchImpl = async () => { requests++; return Response.json({ choices: [{ message: { content: '正常' } }] }); };
+  for (const invalid of [nonCanonical, '', undefined]) {
+    image.image_url.url = invalid;
+    await assert.rejects(streamCompletion({ config, messages, fetchImpl }), { code: 'INVALID_IMAGE' });
+  }
+  assert.equal(requests, 0);
+  image.image_url.url = imageData;
+  assert.equal(await streamCompletion({ config, messages, fetchImpl }), '正常');
+  assert.equal(requests, 1);
+});
+
 test('未完成或失败的回答不被作为后续解释依据', () => {
   const input = session();
   input.threads.independent.messages.push({ role: 'assistant', content: '失败残留', status: 'error' }, { role: 'assistant', content: '中止残留', status: 'stopped' });

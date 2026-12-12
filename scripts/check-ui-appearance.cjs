@@ -33,11 +33,88 @@ const driver = createUiDriver(evaluate);
 async function readyControl(selector) {
   await driver.waitFor(`(()=>{const node=document.querySelector(${quoteJavaScriptString(selector)});return Boolean(node?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&!node.disabled)})()`, '控件可见、启用且进入动画结束', { allowErrors: true });
 }
+function readAnchor() {
+  return evaluate(`(() => {
+    const edge = document.querySelector('[data-scroll="body"]').getBoundingClientRect().top;
+    const block = [...document.querySelectorAll('.message-content > *')].find(node => node.getBoundingClientRect().bottom > edge + 12);
+    return { text: block.textContent, offset: block.getBoundingClientRect().top - edge };
+  })()`);
+}
+
+async function checkScrollDuringResize() {
+  // 在原生尺寸事件内滚动，覆盖用户先于延迟恢复操作的顺序。收藏变化确保同尺寸推送确实重建了正文。
+  await evaluate(`window.addEventListener('resize', () => {
+    const scroller = document.querySelector('[data-scroll="body"]');
+    const block = document.querySelectorAll('.message-content > h3')[6];
+    scroller.scrollTop += block.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 18;
+    window.scrolledDuringResize = true;
+    window.resizeSettled = new Promise(resolve => setTimeout(resolve, 180));
+  }, { once: true })`);
+  const bounds = win.getBounds();
+  win.setBounds({ ...bounds, width: bounds.width + 16 });
+  await waitFor(() => evaluate('window.scrolledDuringResize'), '拉伸期间滚动到新段落');
+  const scrolled = await readAnchor();
+  fixture.session = { ...fixture.session, saved: true };
+  await emit();
+  await waitFor(() => evaluate('Boolean(document.querySelector(".starred"))'), '收藏状态推送');
+  const pushed = await readAnchor();
+  await evaluate('window.resizeSettled');
+  const settled = await readAnchor();
+  const evidence = { scrolled, pushed, settled, trace: await evaluate('window.__anchorTrace') };
+  await fs.writeFile(path.join(output, '拉伸期间滚动诊断.json'), JSON.stringify(evidence, null, 2));
+  assert.equal(scrolled.text, '阅读段落 7', '拉伸后必须到达另一个段落');
+  for (const anchor of [pushed, settled]) {
+    assert.equal(anchor.text, scrolled.text, '状态重绘和拉伸结束均保留主动滚动的位置');
+    assert.ok(Math.abs(anchor.offset - scrolled.offset) <= 3, JSON.stringify(evidence));
+  }
+  observations.push({ 检查: '拉伸期间用户滚动优先', scrolled, pushed, settled });
+  // 无主动滚动时仍需补偿换行，不能用取消所有延迟恢复来通过前面的检查。
+  await evaluate(`window.addEventListener('resize', () => {
+    window.reflowSettled = new Promise(resolve => setTimeout(resolve, 180));
+  }, { once: true })`);
+  win.setBounds(bounds);
+  await waitFor(() => evaluate('Boolean(window.reflowSettled)'), '还原小窗宽度');
+  await evaluate('window.reflowSettled');
+  const restored = await readAnchor();
+  assert.equal(restored.text, settled.text, '保留拉伸前的阅读段落');
+  assert.ok(Math.abs(restored.offset - settled.offset) <= 3, JSON.stringify({ settled, restored }));
+}
+
 async function settledLayout(reading) {
   await waitFor(async () => !fixture.status.windowTransitioning && await evaluate(`!document.documentElement.classList.contains('layout-preparing') && (innerWidth>=640)===${reading} && document.querySelector('.panel')?.classList.contains('reading-layout')===${reading} && document.querySelector('[data-scroll="body"]')?.classList.contains(${quoteJavaScriptString(reading ? 'answer-pane' : 'explain-body')})`), '原生和渲染器布局均已提交');
   await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
 }
 async function click(selector) { await readyControl(selector); await driver.click(undefined, { selector, allowErrors: true }); }
+// 模拟原生提交已到、客户区尺寸仍滞后的顺序。暂停淡入以精确控制交接时机，不依赖机器帧率。
+async function expandWithLateResize() {
+  const setBounds = win.setBounds.bind(win);
+  let target;
+  win.setBounds = (bounds, ...args) => {
+    if (bounds.width > 546) target = bounds;
+    return setBounds({ ...bounds, width: Math.min(546, bounds.width) }, ...args);
+  };
+  await evaluate(`(()=>{
+    const host = document.documentElement;
+    const observer = new MutationObserver(()=>{
+      if (!host.classList.contains('layout-preparing') || host.classList.contains('layout-content-hidden')) return;
+      observer.disconnect();
+      window.lateMotion = document.getAnimations().filter(a=>a.effect?.target?.parentElement?.classList.contains('panel'));
+      for(const a of window.lateMotion) a.pause();
+    });
+    observer.observe(host, {attributes:true,attributeFilter:['class']});
+  })()`);
+  try {
+    await click('.layout-toggle');
+    await waitFor(async () => !fixture.status.windowTransitioning && target?.width >= 858 &&
+      await evaluate('innerWidth<640 && window.lateMotion?.length>0'), '窄窗提交后开始淡入');
+  } finally { win.setBounds = setBounds; }
+  const before = await evaluate('innerWidth');
+  win.setBounds(target);
+  await waitFor(() => evaluate(`innerWidth>=858 && document.querySelector('[data-scroll="body"]')?.classList.contains('answer-pane')`), '迟到的宽窗尺寸');
+  assert.equal(await evaluate(`document.documentElement.classList.contains('layout-preparing')`), true, '滚动容器应在淡入结束前切换');
+  observations.push({ 检查: '提交后迟到的客户区尺寸', 尺寸通知前: before, 尺寸通知后: await evaluate('innerWidth') });
+  await evaluate('window.lateMotion.forEach(a=>a.finish())');
+}
 async function input(selector, value) { await readyControl(selector); await evaluate(`(()=>{const nodes=document.querySelectorAll(${quoteJavaScriptString(selector)});const node=nodes[0];if(nodes.length!==1||!node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})||node.disabled)throw Error('输入目标必须唯一、可见且启用');node.focus();node.value=${quoteJavaScriptString(value)};node.dispatchEvent(new Event('input',{bubbles:true}));})()`); }
 async function shot(name) {
   await evaluate(`Promise.all(document.getAnimations().filter(animation=>animation.effect?.getTiming().iterations!==Infinity).map(animation=>animation.finished.catch(()=>{})))`);
@@ -165,30 +242,37 @@ app.whenReady().then(async () => {
     await evaluate(`(()=>{window.__anchorTrace=[];const record=kind=>{const scroller=document.querySelector('[data-scroll="body"]'),edge=scroller?.getBoundingClientRect().top,block=[...document.querySelectorAll('.message-content > *')].find(node=>node.getBoundingClientRect().bottom>edge+12);window.__anchorTrace.push({kind,width:innerWidth,scroll:scroller?.scrollTop,owner:scroller?.className,text:block?.textContent,offset:block?.getBoundingClientRect().top-edge,time:performance.now()});if(window.__anchorTrace.length>80)window.__anchorTrace.shift();};document.addEventListener('scroll',()=>record('scroll'),true);window.addEventListener('resize',()=>record('resize'));window.pickgloss.onState(value=>record('state:'+value.status?.windowTransitioning));record('before-scroll');})()`);
     await evaluate(`(()=>{const scroller=document.querySelector('[data-scroll="body"]'),block=[...document.querySelectorAll('.message-content > h3')][3];scroller.scrollTop+=block.getBoundingClientRect().top-scroller.getBoundingClientRect().top-18;})()`);
     await delay(35);
-    const beforeAnchor = await evaluate(`(()=>{const scroller=document.querySelector('[data-scroll="body"]'),nodes=[...document.querySelectorAll('.message-content > *')],edge=scroller.getBoundingClientRect().top;const block=nodes.find(node=>node.getBoundingClientRect().bottom>edge+12);return {text:block.textContent,offset:block.getBoundingClientRect().top-edge};})()`);
+    const beforeAnchor = await readAnchor();
+    const savePushTrace = async pushedAnchor => fs.writeFile(path.join(output, '阅读位置推送诊断.json'),
+      JSON.stringify({ beforeAnchor, pushedAnchor, trace: await evaluate('window.__anchorTrace') }, null, 2));
+    if (beforeAnchor.text !== '阅读段落 4') await savePushTrace();
     assert.equal(beforeAnchor.text, '阅读段落 4', '阅读位置回归必须先确实滚动到指定段落，不能在顶部假通过');
     await emit();
     await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
-    const pushedAnchor = await evaluate(`(()=>{const scroller=document.querySelector('[data-scroll="body"]'),nodes=[...document.querySelectorAll('.message-content > *')],edge=scroller.getBoundingClientRect().top;const block=nodes.find(node=>node.getBoundingClientRect().bottom>edge+12);return {text:block.textContent,offset:block.getBoundingClientRect().top-edge};})()`);
+    const pushedAnchor = await readAnchor();
+    await savePushTrace(pushedAnchor);
     assert.equal(pushedAnchor.text, beforeAnchor.text, '同尺寸状态推送不覆盖刚发生的滚动');
     assert.ok(Math.abs(pushedAnchor.offset - beforeAnchor.offset) <= 3, JSON.stringify({ beforeAnchor, pushedAnchor }));
-    await click('.layout-toggle'); await waitFor(async () => !fixture.status.windowTransitioning && win.getBounds().width >= 858, '阅读终态');
+    if (process.argv.includes('--late-client')) await expandWithLateResize();
+    else await click('.layout-toggle');
+    await waitFor(async () => !fixture.status.windowTransitioning && win.getBounds().width >= 858, '阅读终态');
     await waitFor(()=>evaluate(`document.querySelector('.panel').classList.contains('reading-layout')&&document.querySelector('[data-scroll="body"]').classList.contains('answer-pane')`),'渲染器阅读布局');
     await settledLayout(true);
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('.message')).fontSize`), '16px');
-    const afterAnchor = await evaluate(`(()=>{const scroller=document.querySelector('[data-scroll="body"]'),nodes=[...document.querySelectorAll('.message-content > *')],edge=scroller.getBoundingClientRect().top;const block=nodes.find(node=>node.getBoundingClientRect().bottom>edge+12);return {text:block.textContent,offset:block.getBoundingClientRect().top-edge};})()`);
+    const afterAnchor = await readAnchor();
     const anchorEvidence = JSON.stringify({ beforeAnchor, afterAnchor, bounds: win.getBounds(), trace: await evaluate('window.__anchorTrace') });
     assert.equal(afterAnchor.text, beforeAnchor.text, anchorEvidence); assert.ok(Math.abs(afterAnchor.offset - beforeAnchor.offset) <= 3, anchorEvidence);
     observations.push({ 检查: '跨布局保持同一阅读段落', 之前: beforeAnchor, 之后: afterAnchor });
     await click('.layout-toggle'); await waitFor(async () => !fixture.status.windowTransitioning && Math.abs(win.getBounds().width - (fractionalClientFixture ? 322 : 300)) <= 2, '阅读收回终态');
     await waitFor(()=>evaluate(`!document.querySelector('.panel').classList.contains('reading-layout')&&document.querySelector('[data-scroll="body"]').classList.contains('explain-body')`),'渲染器小窗布局');
     await settledLayout(false);
-    const returnedAnchor = await evaluate(`(()=>{const scroller=document.querySelector('[data-scroll="body"]'),nodes=[...document.querySelectorAll('.message-content > *')],edge=scroller.getBoundingClientRect().top;const block=nodes.find(node=>node.getBoundingClientRect().bottom>edge+12);return {text:block.textContent,offset:block.getBoundingClientRect().top-edge};})()`);
+    const returnedAnchor = await readAnchor();
     const returnEvidence = { beforeAnchor, afterAnchor, returnedAnchor, trace: await evaluate('window.__anchorTrace'), renderer: await evaluate('({width:innerWidth,height:innerHeight,preparing:document.documentElement.classList.contains("layout-preparing"),reducedMotion:document.documentElement.classList.contains("reduced-motion")})') };
     await fs.writeFile(path.join(output, '阅读位置往返诊断.json'), JSON.stringify(returnEvidence, null, 2));
     assert.equal(returnedAnchor.text, beforeAnchor.text, JSON.stringify(returnEvidence)); assert.ok(Math.abs(returnedAnchor.offset - beforeAnchor.offset) <= 3, JSON.stringify(returnEvidence));
     observations.push({ 检查: '状态推送与往返布局不覆盖阅读位置', 推送后: pushedAnchor, 收回后: returnedAnchor });
     if (process.argv.includes('--anchor-only')) {
+      if (reducedMotionFixture) await checkScrollDuringResize();
       await fs.writeFile(path.join(output, '阅读位置专项.json'), JSON.stringify({ 通过: true, 减少动态效果: reducedMotionFixture, observations }, null, 2));
       clearTimeout(timeout); desktop.dispose(); app.exit(0); return;
     }

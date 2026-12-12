@@ -6,6 +6,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const http = require('node:http');
+const { randomInt } = require('node:crypto');
+const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 const { recognizeWindows } = require('../src/windows/ocr.cjs');
 const { translateScreenshot, TRANSLATION_LANGUAGES, translationOptions, translationUsesSearch, ocrBlocks } = require('../src/core/translation.cjs');
@@ -36,6 +38,20 @@ async function recognizeFixture(input, singleWord = false) {
 const evaluate = code => win.webContents.executeJavaScript(code);
 const driver = createUiDriver(evaluate);
 const overlayDriver = createUiDriver(code => overlay.webContents.executeJavaScript(code));
+
+// 系统给端口 0 分配过 fetch 拒绝连接的 6666。只在回环高端口启动夹具，不重试翻译请求。
+async function listenForTranslation(server) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      server.listen(randomInt(49152, 65536), '127.0.0.1');
+      await once(server, 'listening');
+      return;
+    } catch (error) {
+      if (attempt >= 8 || error.code !== 'EADDRINUSE') throw error;
+    }
+  }
+}
+
 async function changedFixture(script, previousImage) {
   await fixture.webContents.executeJavaScript(script);
   await fixture.webContents.executeJavaScript('document.fonts.ready.then(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))');
@@ -222,9 +238,13 @@ app.whenReady().then(async () => {
         res.end('测试夹具请求无效');
       }
     });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    report.阶段 = '本机多行翻译请求';
+    await listenForTranslation(server);
+    report.回环端口 = server.address().port;
     const result = await translateScreenshot({ imageData, recognize: recognizeFixture, options: { sourceLanguage: 'en' },
       configs: { text: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: '隔离翻译模型' } } });
+    report.首批请求数 = requests.length;
+    report.首批块状态 = result.blocks.map(({ status, errorCode }) => ({ status, errorCode }));
     assert.equal(requests.length, 1, '多行文字只发送一次翻译请求');
     assert.equal(result.blocks[0].translation, '你好，世界。', '按编号恢复服务返回的乱序译文');
     const placement = { region: { x: 10, y: 10, width: 310, height: 102 }, displayBounds: { x: 0, y: 0, width: 860, height: 690 } };

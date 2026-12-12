@@ -38,10 +38,13 @@ async function structuralProbe() {
         isLoading: () => false, setWindowOpenHandler() {}, send: (channel, state) => messages.push({ channel, state, kind: this.kind }), });
       windows.push(this); events.push({ stage: '构建窗口', at: now });
     }
-    loadFile(_file, options) {
-      this.kind = options.query.window;
-      this.webContents.mainFrame.url = pathToFileURL(path.join(__dirname, '../src/renderer/index.html')).href + '?window=' + this.kind;
-      events.push({ stage: '开始loadFile', at: now });
+    loadFile(file, options) {
+      return this.loadURL(pathToFileURL(file).href + '?window=' + options.query.window);
+    }
+    loadURL(url) {
+      this.kind = new URL(url).searchParams.get('window');
+      this.webContents.mainFrame.url = url;
+      events.push({ stage: '开始loadURL', at: now });
       return Promise.resolve();
     }
     isDestroyed() { return this.destroyed; } isVisible() { return false; }
@@ -189,7 +192,8 @@ new MutationObserver(() => {
     if (currentDesktop?.stateFor) {
       // renderer 加载的是只读源码副本；把相同窗口身份映射回正式 URL 再验证正式 surfaceState。
       const frame = { url: pathToFileURL(path.join(__dirname, '../src/renderer/index.html')).href + '?window=capture' };
-      state = currentDesktop.stateFor({ sender: { id: event.sender.id, mainFrame: frame }, senderFrame: frame }, state);
+      state = currentDesktop.stateFor({ sender: { id: event.sender.id, mainFrame: frame }, senderFrame: frame }, state,
+        { subscribed: payload?.subscribed === true });
     }
     replies.push({ run: currentRun, at: performance.now(), imageBytes: state.capture?.imageData ? Buffer.byteLength(state.capture.imageData) : 0 });
     return { ok: true, value: state };
@@ -214,9 +218,12 @@ new MutationObserver(() => {
         sends.push({ channel, started, syncMs: performance.now() - started, imageBytes: bytes, kind: this.probeKind, webContentsId: this.webContents.id, run: currentRun });
       };
     }
-    loadFile(_file, options = {}) {
-      this.probeKind = options.query?.window || 'capture';
-      runEvents.push({ stage: 'loadFile', at: performance.now(), webContentsId: this.webContents.id, run: currentRun });
+    loadFile(_file, options) {
+      return this.loadURL(pathToFileURL(path.join(snapshotRenderer, 'index.html')).href + '?window=' + options.query.window);
+    }
+    loadURL(url) {
+      this.probeKind = new URL(url).searchParams.get('window');
+      runEvents.push({ stage: 'loadURL', at: performance.now(), webContentsId: this.webContents.id, run: currentRun });
       const destination = pathToFileURL(path.join(snapshotRenderer, 'index.html'));
       destination.searchParams.set('window', this.probeKind);
       return super.loadURL(destination.href);
@@ -224,9 +231,11 @@ new MutationObserver(() => {
     show() { runEvents.push({ stage: 'show-intercepted', at: performance.now(), webContentsId: this.webContents.id, run: currentRun }); }
     showInactive() {} focus() {}
   }
-  function fakeState(capture) {
+  function fakeState(capture, targetLanguage = 'zh-Hans') {
     return { view: 'paste', session: null, history: [], settingsSection: 'service', pinned: false, wide: false,
-      capture, settings: { prefs: { appearance: require('../src/core/appearance.cjs').defaultAppearance() }, text: {}, vision: {} },
+      capture, translationLanguages: require('../src/core/translation.cjs').TRANSLATION_LANGUAGES,
+      settings: { prefs: { appearance: require('../src/core/appearance.cjs').defaultAppearance(),
+        screenshotTranslation: { sourceLanguage: 'auto', targetLanguage } }, text: {}, vision: {} },
       status: { error: '', shortcutErrors: [], selection: '虚构截图时序诊断' } };
   }
   async function until(check, description, timeoutMs = 8000) {
@@ -360,19 +369,33 @@ new MutationObserver(() => {
       if (process.argv.includes('--assert-fast') && ack && decodeToRendererAckMs > 250) throw new Error('隐藏截图解码后等待就绪回执超过250毫秒。');
       if (currentDesktop.captureReady) assert.equal(win.probeBackgroundThrottling, false, '隐藏框选窗口必须自行配置关闭后台节流。');
       await win.webContents.executeJavaScript('globalThis.__captureLatencyImage = document.querySelector(".capture-image")');
-      const beforeMetadata = marks.length, beforeMetadataSend = sends.length;
-      currentDesktop.broadcast(fakeState(currentDesktop.captureState()));
-      await until(() => marks.slice(beforeMetadata).find(value => value.stage === 'processed' && value.webContentsId === win.webContents.id), '后续状态处理');
+      const beforeMetadataSend = sends.length;
+      const unrelated = fakeState(currentDesktop.captureState());
+      unrelated.status.selection = '无关的划词状态变化';
+      currentDesktop.broadcast(unrelated);
+      const unrelatedSends = sends.length - beforeMetadataSend;
+      if (process.argv.includes('--assert-fast')) assert.equal(unrelatedSends, 0, '无关的划词状态不能重发框选状态。');
+      // 用界面确实需要的变化验证投送。等待控件生效，避免把其他 IPC 回执当成本次更新。
+      const language = () => win.webContents.executeJavaScript(`document.querySelector('select[aria-label="目标语言"]').value`);
+      assert.equal(await language(), 'zh-Hans');
+      currentDesktop.broadcast(fakeState(currentDesktop.captureState(), 'en'));
+      await until(async () => await language() === 'en', '框选目标语言更新');
       const imageNodePreserved = await win.webContents.executeJavaScript('globalThis.__captureLatencyImage === document.querySelector(".capture-image")');
       assert.equal(imageNodePreserved, true, '同次截图普通状态不能重建图片节点。');
       const metadataResentImageBytes = sends.slice(beforeMetadataSend).reduce((sum, value) => sum + value.imageBytes, 0);
       if (currentDesktop.stateFor) assert.equal(metadataResentImageBytes, 0, '后续普通状态不能重传整屏字段。');
       const captureSends = sends.slice(sendStart);
+      const totalFullImageDeliveries = captureSends.filter(value => value.imageBytes).length + replies.slice(replyStart).filter(value => value.imageBytes).length;
+      if (process.argv.includes('--assert-fast')) {
+        assert.equal(totalFullImageDeliveries, 1, '含启动回执在内，同一轮截图只能交付一次完整预览。');
+        assert.equal(encodes.length - encodeStart, 1, '同一轮截图只编码一次完整预览。');
+        if (round) assert.equal(win, priorCaptureWindow, '连续截图必须复用同一框选窗口。');
+      }
       pipeline.push({ label: config.label, round: round + 1, reusedCaptureWindow: win === priorCaptureWindow, startToDecodedMs: ready.mainAt - started,
         startToRendererAckMs: ack ? ack.at - started : null, rendererReadyAccepted: ack?.accepted || false,
         decodeToRendererAckMs,
         captureBackgroundThrottling: win.probeBackgroundThrottling, helperForcedUnthrottled: process.argv.includes('--force-unthrottled'),
-        imageNodePreserved, metadataResentImageBytes,
+        unrelatedSends, imageNodePreserved, metadataResentImageBytes,
         triggerToGetSourcesSubstituteMs: requests.at(-1).at - started,
         getSourcesSubstituteCalls: requests.filter(value => value.run === currentRun).length,
         requestedThumbnailSize: requests.at(-1).thumbnailSize,
@@ -382,7 +405,7 @@ new MutationObserver(() => {
         fullImageSends: captureSends.filter(value => value.imageBytes).length,
         fullImageBroadcastBytes: captureSends.reduce((sum, value) => sum + value.imageBytes, 0),
         fullImageBootstrapReplies: replies.slice(replyStart).filter(value => value.imageBytes).length,
-        totalFullImageDeliveries: captureSends.filter(value => value.imageBytes).length + replies.slice(replyStart).filter(value => value.imageBytes).length,
+        totalFullImageDeliveries,
         sendSyncMs: distribution(captureSends.map(value => value.syncMs)), decodeMs: ready.decodeMs,
         naturalWidth: ready.naturalWidth, naturalHeight: ready.naturalHeight });
       currentDesktop.cancelCapture();

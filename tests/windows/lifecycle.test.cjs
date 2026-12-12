@@ -168,6 +168,238 @@ test('七个窗口的动作授权矩阵与动作目录改造前的快照逐格�
   }
 });
 
+test('历史只发送给历史页，辅助窗口不携带会话材料，菜单保留当前模式的回答状态', () => {
+  const { desktop, made } = desktopHarness();
+  desktop.openPanel(); desktop.setOrb(true); desktop.startSelection(true); desktop.menu(); desktop.prepareCapture();
+  desktop.showTranslation({ region: { x: 10, y: 20, width: 140, height: 90 }, displayBounds: { x: 0, y: 0, width: 1440, height: 900 } }, 'overlay');
+  const state = { view: 'history', history: [{ title: '虚构历史记录' }], historyQuery: '虚构', historyOpenId: 3,
+    serviceCatalog: { models: ['示例模型'] }, settingsFilePath: '示例设置路径', translationLanguages: ['示例语言'],
+    session: { id: '当前会话', activeMode: 'visual', imageData: '虚构截图', threads: {
+      context: { status: 'done' }, visual: { messages: [{ role: 'assistant', status: 'streaming', content: '虚构回答' }] },
+    } }, settings: { prefs: { orbAction: 'capture', shortcuts: { capture: 'F8' } } }, status: { menuOpen: true } };
+  desktop.broadcast(state);
+  const read = win => desktop.stateFor({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, state);
+  for (const win of made) for (const value of [win.messages.at(-1)[1], read(win)]) {
+    if (win.kind === 'panel') {
+      assert.equal(value.history[0].title, '虚构历史记录');
+      assert.equal(value.historyOpenId, 3);
+      assert.equal(value.session.id, '当前会话');
+    } else {
+      assert.equal(value.history.length, 0);
+      assert.equal(value.session, null);
+      assert.doesNotMatch(JSON.stringify(value), /虚构历史记录|虚构截图|虚构回答/);
+    }
+    if (win.kind === 'menu') {
+      assert.equal(value.threadStatus, 'streaming');
+      assert.equal(value.settings.prefs.shortcuts.capture, 'F8');
+      assert.equal(value.status.menuOpen, true);
+    }
+    if (win.kind === 'orb') assert.equal(value.settings.prefs.orbAction, 'capture');
+  }
+  state.session.threads.visual.status = 'done';
+  state.view = 'explain';
+  desktop.broadcast(state);
+  assert.equal(made.find(win => win.kind === 'menu').messages.at(-1)[1].threadStatus, 'done');
+  const panel = made.find(win => win.kind === 'panel');
+  const explain = panel.messages.at(-1)[1];
+  assert.equal(explain.history.length, 0);
+  assert.equal(explain.translationLanguages, undefined);
+  assert.equal(explain.serviceCatalog, undefined);
+  assert.equal(explain.settingsFilePath, undefined);
+  state.view = 'settings'; desktop.broadcast(state);
+  assert.deepEqual(panel.messages.at(-1)[1].serviceCatalog, state.serviceCatalog);
+  assert.equal(panel.messages.at(-1)[1].settingsFilePath, state.settingsFilePath);
+  assert.equal(made.find(win => win.kind === 'capture').messages.at(-1)[1].translationLanguages[0], '示例语言');
+});
+
+test('解释和预览共用当前图，变图、切换、窗口重载和显式恢复必须重新给图', () => {
+  const { desktop, made } = desktopHarness();
+  desktop.openPanel();
+  const panel = made[0], sender = panel.webContents;
+  const state = { view: 'preview', session: { id: '甲', kind: 'image', imageData: '图一', note: '' } };
+  const send = () => { desktop.broadcast(state); return panel.messages.at(-1)[1].session; };
+  const first = send();
+  assert.equal(first.imageData, '图一');
+  assert.ok(first.imageVersion);
+  state.view = 'explain';
+  state.session.note = '新说明';
+  const next = send();
+  assert.equal(next.note, '新说明');
+  assert.equal(next.imageData, undefined);
+  assert.equal(next.imageVersion, first.imageVersion);
+  assert.equal(state.session.imageData, '图一');
+  const full = desktop.stateFor({ sender, senderFrame: sender.mainFrame }, state);
+  assert.equal(full.session.imageData, '图一');
+  assert.equal(full.session.imageVersion, first.imageVersion);
+  state.session.imageData = '图二';
+  const changed = send();
+  assert.notEqual(changed.imageVersion, first.imageVersion);
+  assert.equal(changed.imageData, '图二');
+  state.session.id = '乙';
+  assert.equal(send().imageData, '图二');
+  sender.emit('did-start-navigation');
+  sender.emit('did-finish-load');
+  assert.equal(panel.messages.at(-1)[1].session.imageData, '图二');
+  assert.equal(send().imageData, undefined);
+  state.view = 'history';
+  assert.equal(send().imageData, undefined);
+  state.view = 'explain';
+  assert.equal(send().imageData, '图二');
+  state.session = null;
+  assert.equal(send(), null);
+  state.session = { id: '乙', kind: 'image', imageData: '图二' };
+  assert.equal(send().imageData, '图二');
+  sender.emit('render-process-gone'); desktop.openPanel(); desktop.broadcast(state);
+  assert.equal(made.at(-1).messages.at(-1)[1].session.imageData, '图二');
+});
+
+for (const first of ['订阅', '加载完成']) test(`${first}先到时首张图只交付一次，过期广播不回滚会话`, () => {
+  const { desktop, made } = desktopHarness({ loading: true });
+  desktop.openPanel();
+  const win = made[0], sender = win.webContents, event = { sender, senderFrame: sender.mainFrame };
+  const state = { stateRevision: 1, view: 'preview', session: { id: '甲', imageData: '原图' } };
+  desktop.broadcast(state);
+  const finish = () => { win.loading = false; sender.emit('did-finish-load'); return win.messages.at(-1)[1]; };
+  const subscribe = () => desktop.stateFor(event, { ...state, stateRevision: 2 }, { subscribed: true });
+  const [a, b] = first === '订阅' ? [subscribe(), finish()] : [finish(), subscribe()];
+  assert.equal(a.session.imageData, '原图');
+  assert.equal(b.session.imageData, undefined);
+  assert.equal(a.session.imageVersion, b.session.imageVersion);
+  assert.ok(b.snapshotId > a.snapshotId);
+  desktop.broadcast({ ...state, session: null });
+  assert.equal(win.messages.at(-1)[1].session.id, '甲');
+  assert.equal(desktop.stateFor(event, state).session.imageData, '原图');
+});
+
+test('复用启动快照时带上已有置顶编号，后续广播不延续该编号', () => {
+  const { desktop, made } = desktopHarness({ loading: true });
+  desktop.openPanel();
+  const win = made[0], sender = win.webContents, event = { sender, senderFrame: sender.mainFrame };
+  const boot = { stateRevision: 1, view: 'paste', pinFeedback: null, pinFeedbackBaseline: '已通知' };
+  assert.equal(desktop.stateFor(event, boot, { subscribed: true }).pinFeedbackBaseline, '已通知');
+  win.loading = false; sender.emit('did-finish-load');
+  assert.equal(win.messages.at(-1)[1].pinFeedbackBaseline, '已通知');
+  desktop.broadcast({ stateRevision: 2, view: 'paste', pinFeedback: { id: '新置顶', enabled: true } });
+  assert.equal(Object.hasOwn(win.messages.at(-1)[1], 'pinFeedbackBaseline'), false);
+  assert.equal(win.messages.at(-1)[1].pinFeedback.id, '新置顶');
+  const resumed = desktop.stateFor(event, boot);
+  assert.equal(resumed.pinFeedback, null);
+  assert.equal(resumed.pinFeedbackBaseline, '新置顶');
+});
+
+test('没有置顶事件时复用启动快照不向普通推送添加空基准', () => {
+  const { desktop, made } = desktopHarness({ loading: true });
+  desktop.openPanel();
+  const win = made[0], sender = win.webContents;
+  desktop.stateFor({ sender, senderFrame: sender.mainFrame }, { view: 'paste', pinFeedback: null, pinFeedbackBaseline: null });
+  win.loading = false; sender.emit('did-finish-load');
+  assert.equal(Object.hasOwn(win.messages.at(-1)[1], 'pinFeedbackBaseline'), false);
+});
+
+test('较晚返回的启动快照不能盖住补充上下文结束后的普通划词入口', async () => {
+  const { desktop, made, worker, commands } = desktopHarness();
+  desktop.startSelection(true); desktop.openPanel();
+  desktop.broadcast({ stateRevision: 1 });
+  desktop.startContextSelection('上下文会话');
+  const win = made.find(value => value.kind === 'selection'), sender = win.webContents;
+  const initial = desktop.stateFor({ sender, senderFrame: sender.mainFrame }, { stateRevision: 2 });
+  assert.equal(initial.contextSelectionPrompt, true);
+  worker.emit('message', { type: 'pending-cancelled', requestId: commands.at(-1).requestId });
+  worker.emit('message', { type: 'dismiss' });
+  worker.emit('message', { type: 'pending-cancelled', requestId: commands.at(-1).requestId });
+  worker.emit('message', { type: 'selection', text: '普通划词', point: { x: 900, y: 300 } });
+  const next = win.messages.at(-1)[1];
+  assert.ok(next.snapshotId > initial.snapshotId);
+  assert.equal(next.contextSelectionPrompt, false);
+  assert.ok(next.selectionEntry > initial.selectionEntry);
+  const { createStateReceiver } = await import('../../src/renderer/state-receiver.mjs');
+  const applied = [];
+  const receiver = createStateReceiver({ apply: value => applied.push(value) });
+  receiver.receive(next); receiver.receive(initial);
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].contextSelectionPrompt, false);
+});
+
+test('正文帧只跟随已交付给面板的当前回答，混合状态、切页、重载、换图和停止都会回到完整投送', () => {
+  const { desktop, made } = desktopHarness();
+  desktop.openPanel(); desktop.setOrb(true);
+  const [panel, orb] = made;
+  const reply = { id: '回答', role: 'assistant', status: 'streaming', content: '首段' };
+  const thread = { status: 'streaming', messages: [reply] };
+  const session = { id: '甲', activeMode: 'visual', imageData: '图一', threads: { visual: thread } };
+  const state = { view: 'explain', session, settings: { prefs: {} }, status: {} };
+  const send = changed => { desktop.broadcast(state, changed); return panel.messages.at(-1)[1]; };
+  const first = send(reply);
+  assert.equal(first.session.imageData, '图一');
+  reply.content += '第二段';
+  const second = send(reply);
+  assert.deepEqual(Object.keys(second).sort(), ['answer', 'snapshotId']);
+  assert.equal(second.answer.base, first.snapshotId);
+  assert.equal(second.answer.content, '首段第二段');
+  assert.equal(second.answer.messageId, reply.id);
+  assert.equal(orb.messages.length, 1);
+  assert.equal(send(reply).answer.base, first.snapshotId);
+  state.pinned = true;
+  const mixed = send();
+  assert.equal(mixed.pinned, true);
+  assert.equal(send(reply).answer.base, mixed.snapshotId);
+  state.view = 'history'; assert.equal(send(reply).view, 'history');
+  state.view = 'explain'; assert.equal(send(reply).session.imageData, '图一');
+  session.imageData = '图二'; assert.equal(send(reply).session.imageData, '图二');
+  panel.webContents.emit('did-start-navigation');
+  assert.equal(send(reply).session.imageData, '图二');
+  const sender = panel.webContents;
+  desktop.stateFor({ sender, senderFrame: sender.mainFrame }, state);
+  assert.equal(send(reply).session.id, '甲', '显式启动回执不能成为后续正文的推送基线');
+  const other = { ...reply, id: '另一条回答' };
+  thread.messages = [other];
+  assert.equal(send(reply).session.threads.visual.messages[0].id, other.id);
+  other.status = thread.status = 'stopped';
+  assert.equal(send(other).session.threads.visual.status, 'stopped');
+});
+
+test('静态覆盖译文和控制窗不随解释重发，译文进度、预览、布局、主题与关闭仍送达', () => {
+  const { desktop, made } = desktopHarness();
+  const placement = { region: { x: 10, y: 20, width: 140, height: 90 }, displayBounds: { x: 0, y: 0, width: 1440, height: 900 } };
+  const layout = desktop.showTranslation(placement, 'overlay');
+  const overlay = made.find(win => win.kind === 'translation-overlay'), controls = made.find(win => win.kind === 'translation');
+  const translation = { id: '译一', imageData: '图一', options: { displayMode: 'overlay', showOriginal: false },
+    layout, blocks: [{ id: 0, text: '示例', translation: '', status: 'pending' }], status: 'translating' };
+  const state = { translation, session: { id: '解释一', text: '' }, status: { appearanceDark: false } };
+  const last = win => win.messages.at(-1)[1].translation;
+  desktop.broadcast(state);
+  const first = last(overlay);
+  assert.equal(first.imageData, '图一');
+  assert.equal(last(controls).imageData, undefined);
+  for (let i = 0; i < 100; i++) { state.session.text += '字'; desktop.broadcast(state); }
+  for (const win of [controls, overlay]) assert.equal(win.messages.length, 1);
+  Object.assign(translation.blocks[0], { status: 'complete', translation: '例子' });
+  desktop.broadcast(state);
+  for (const win of [controls, overlay]) {
+    assert.equal(win.messages.length, 2);
+    assert.equal(last(win).blocks[0].translation, '例子');
+    assert.equal(last(win).imageData, undefined);
+  }
+  assert.equal(last(overlay).imageVersion, first.imageVersion);
+  translation.status = 'complete'; desktop.broadcast(state);
+  translation.controlsPinned = true; desktop.broadcast(state);
+  assert.equal(overlay.messages.length, 3, '单独置顶工具条不重画译文');
+  assert.equal(last(controls).controlsPinned, true);
+  translation.options.showOriginal = true; desktop.broadcast(state);
+  translation.options.showOriginal = false; desktop.broadcast(state);
+  translation.layout.image.width++; desktop.broadcast(state);
+  state.status.appearanceDark = true; desktop.broadcast(state);
+  assert.equal(overlay.messages.length, 7);
+  assert.equal(last(overlay).imageData, undefined);
+  const sender = overlay.webContents;
+  assert.equal(desktop.stateFor({ sender, senderFrame: sender.mainFrame }, state).translation.imageData, '图一');
+  translation.imageData = '图二'; desktop.broadcast(state);
+  assert.equal(last(overlay).imageData, '图二');
+  assert.notEqual(last(overlay).imageVersion, first.imageVersion);
+  state.translation = null; desktop.broadcast(state);
+  for (const win of [controls, overlay]) assert.equal(last(win), null);
+});
+
 test('解包路径经规范化后，窗口使用同一个入口加载与授权', () => {
   const canonicalRendererPath = path.resolve('便携版 解包目录', 'renderer', 'index.html');
   const { desktop, made } = desktopHarness({ canonicalRendererPath });
@@ -901,8 +1133,8 @@ test('不支持磨砂或系统减少透明时关闭助手背景并回退 CSS 实
     desktop.broadcast(state); assert.equal(messages.length, 0);
     for (const win of made) { win.loading = false; win.webContents.emit('did-finish-load'); }
     assert.equal(messages.length, 2);
-    desktop.broadcast(state); assert.equal(messages.length, 4);
-    for (const message of messages) { assert.equal(message[1].settings, state.settings); assert.equal(message[1].capture, null); }
+    desktop.broadcast(state); assert.equal(messages.length, 3, '相同外观无需重复唤醒悬浮球');
+    for (const message of messages) { assert.equal(message[1].settings.prefs.appearance, state.settings.prefs.appearance); assert.equal(message[1].capture, null); }
   }
 });
 
@@ -1284,7 +1516,10 @@ test('截图预览只编码一次并定向送给截图窗口，普通状态不�
   assert.equal(options.thumbnailSize.width, 2880); assert.equal(options.thumbnailSize.height, 1800);
   assert.equal(overlay.isVisible(), false, '解码 ACK 前不显示空白预览');
   desktop.broadcast({ status: {}, capture: first }); desktop.broadcast({ status: { error: '' }, capture: again });
+  assert.equal(overlay.messages.filter(message => message[1].capture).length, 1, '无关状态不能重复唤醒框选窗口');
+  desktop.broadcast({ capture: again, settings: { prefs: { screenshotTranslation: { targetLanguage: 'ja' } } } });
   const overlays = overlay.messages.map(message => message[1]).filter(state => state.capture);
+  assert.equal(overlays.at(-1).settings.prefs.screenshotTranslation.targetLanguage, 'ja');
   assert.equal(overlays.filter(state => state.capture.imageData).length, 1);
   assert.equal(overlays.at(-1).capture.id, first.id); assert.equal(overlays.at(-1).capture.imageData, undefined);
   for (const win of made.filter(win => win.kind !== 'capture')) for (const message of win.messages) assert.equal(message[1].capture, null);

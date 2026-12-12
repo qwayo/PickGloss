@@ -5,12 +5,15 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+let receiver;
+test.before(async () => { receiver = await import('../../src/renderer/state-receiver.mjs'); });
 
 function renderer(invoke = async () => ({ ok: true })) {
   const calls = [];
   let timestamp = 100000;
   const root = { style: {}, querySelector: () => null, querySelectorAll: () => [], setAttribute() {}, replaceChildren() {} };
   const context = {
+    ...receiver,
     URL, URLSearchParams, Date: class extends Date { static now() { return timestamp; } },
     document: {
       documentElement: { classList: { toggle() {}, add() {}, remove() {} } },

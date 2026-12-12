@@ -5,13 +5,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { createSurfaceDelivery } = require('../../src/windows/surface-state.cjs');
+let receiver;
+test.before(async () => { receiver = await import('../../src/renderer/state-receiver.mjs'); });
 
 // 在隔离上下文执行真实界面逻辑；只替换绘制和 IPC，不启动窗口或发送网络请求。
 function renderer(invoke = async () => ({ ok: true })) {
   const calls = [], fields = new Map(), renders = [];
-  let timer, beforeQuit;
+  let timer, beforeQuit, onState, sounds = 0;
   const root = { style: {}, querySelector: () => null, querySelectorAll: () => [], setAttribute() {} };
   const context = {
+    ...receiver,
+    Audio: class { async play() { sounds++; } },
     document: { documentElement: { classList: { toggle() {} } }, getElementById: () => root, addEventListener() {} },
     location: { search: '?window=panel' }, URLSearchParams,
     contextParts: source => [{text: source, selected: false}],
@@ -23,7 +28,7 @@ function renderer(invoke = async () => ({ ok: true })) {
       addEventListener() {},
       pickgloss: {
         invoke: async (action, payload) => { calls.push({ action, payload }); return invoke(action, payload); },
-        onState: () => () => {},
+        onState: callback => { onState = callback; return () => {}; },
         onBeforeQuit: callback => { beforeQuit = callback; return () => {}; },
       },
     },
@@ -46,8 +51,12 @@ function renderer(invoke = async () => ({ ok: true })) {
     globalThis.audit = {receive, rememberDraft, scheduleDraft, flushDraft, sendQuestion,
       openSettings, previewView, explainView, footer, bootstrap, hasProvider, effectiveProvider, statusErrorKey, getSettingsSection: () => settingsSection, setState: value => state = value};
     globalThis.audit.draftValue = draftValue;
+    globalThis.audit.releaseControl = control => {
+      pressedAnswerControl = control; deferredAnswerUpdate = true; finishAnswerPointer();
+    };
   `, Object.assign(context, { testFields: fields, testRenders: renders }));
-  return { ...context.audit, calls, fields, renders, fireTimer() { const fn = timer; timer = null; fn?.(); }, quit: () => beforeQuit() };
+  return { ...context.audit, calls, fields, renders, push: value => onState(value), sounds: () => sounds,
+    fireTimer() { const fn = timer; timer = null; fn?.(); }, quit: () => beforeQuit() };
 }
 
 function state(id, view = 'explain', kind = 'text') {
@@ -59,6 +68,40 @@ function state(id, view = 'explain', kind = 'text') {
 }
 
 function input(id, value, mode = 'context') { return { dataset: { session: id, mode }, value }; }
+
+for (const first of ['启动回执', '加载推送']) test(`${first}先到时不重播旧置顶，下一次置顶只响一次`, async () => {
+  const delivery = createSurfaceDelivery();
+  const current = { ...state('会话A', 'paste'), pinned: true };
+  const initial = { ...current, pinFeedback: null, pinFeedbackBaseline: '旧置顶' };
+  const ui = renderer(async () => ({ ok: true, value: send(initial, { bootstrap: true, subscribed: true }) }));
+  const contents = { send: (_, value) => ui.push(value) };
+  const send = (value, options) => delivery.deliver('panel', contents, value, {}, options);
+  const loading = ui.bootstrap();
+  if (first === '启动回执') await loading;
+  send(initial);
+  await loading;
+  send({ ...current, pinFeedback: { id: '旧置顶', enabled: true } });
+  assert.equal(ui.sounds(), 0);
+  send({ ...current, pinned: false, pinFeedback: { id: '取消置顶', enabled: false } });
+  const pinned = { ...current, pinFeedback: { id: '新置顶', enabled: true } };
+  send(pinned);
+  send(pinned);
+  assert.equal(ui.sounds(), 1);
+});
+
+test('停止按钮已随点击重绘时，迟到的流式补绘不替换新会话输入框', () => {
+  const ui = renderer();
+  ui.setState(state('会话A'));
+  const control = { isConnected: true };
+  ui.releaseControl(control);
+  control.isConnected = false;
+  ui.setState(state('会话B'));
+  ui.fireTimer();
+  assert.equal(ui.renders.length, 0);
+  ui.releaseControl({ isConnected: true });
+  ui.fireTimer();
+  assert.equal(ui.renders.length, 1, '仍然连在页面上的控件会补绘');
+});
 
 test('从历史页重载后再次进入同一设置分类，使用主进程指定的分类', () => {
   const ui = renderer();

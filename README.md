@@ -14,7 +14,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Electron-45.0.0-1f2937?style=for-the-badge&logo=electron&logoColor=9FEAF9" alt="Electron 45.0.0">
+    <img src="https://img.shields.io/badge/Electron-45.6.1-1f2937?style=for-the-badge&logo=electron&logoColor=9FEAF9" alt="Electron 45.6.1">
     <img src="https://img.shields.io/badge/Node.js-%3E%3D18-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js">
     <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows x64">
     <img src="https://img.shields.io/badge/Markdown-markdown--it-000000?style=for-the-badge&logo=markdown&logoColor=white" alt="markdown-it">

@@ -27,9 +27,11 @@ runSteps([
 
 ## 隐藏界面与便携包
 
+复核窗口投送对菜单和设置的影响时，先运行 `npm run build:native`，再用项目内的 Electron 执行 `electron scripts/check-ui-refinements.cjs --output-dir output/verification/refinements-current`。检查会核对当前缩放下的原生描边、置顶反馈、生成前后停止菜单项的增减，以及快捷键松开后自动写盘、失败保留和重载。系统热键和声音使用替身。
+
 | 入口 | 覆盖 | 运行阶段 |
 | --- | --- | --- |
-| `npm run check:ui` | 唯一点击夹具、300×483 服务界面、正式桌面模块隐藏检查 | Windows 普通 CI 与本机 |
+| `npm run check:ui` | 唯一点击夹具、300×483 服务界面、流式回答交互、正式桌面模块隐藏检查 | Windows 普通 CI 与本机 |
 | `npm run check:portable -- <候选目录>` | 冻结文件和 ZIP 校验、真实 EXE 保存失败阻断、真实 preload/主进程与本机服务贯通 | 打包后或已有冻结候选包 |
 | `npm run package` | 构建 ZIP 并自动执行上述冻结包验证 | 本机构建 |
 | `npm run dist:win` | 在 ZIP 构建和验证的基础上打包安装版与便携版，验证便携 EXE 的启动与退出 | 本机构建、打包专项及发布 CD |
@@ -37,6 +39,10 @@ runSteps([
 | `npm run check:merge` | 与改动入口相同，另要求实际获焦滑块及本机 OCR | 有交互桌面和所需识别语言的本地合并前检查 |
 
 普通 PR 和主分支 CI 调用 `check:changes`，在界面相关改动中运行 `check:ui`，在版本／打包相关改动中自动执行完整冻结包验证。检查报告及隔离证据每次保留；没有交互桌面的 CI 不执行原生实屏检查。阅读视图等既有检查按产品改动相关性运行。
+
+`npm run test:interaction` 可单独复查流式回答。它用真实面板投送模块和隔离测试桥，在按下与松开停止按钮之间送入累计正文，检查三种模式的单次停止、追问输入框焦点、阅读位置和重新解释前的草稿保存。
+
+调整窗口字段时，同步核对 `src/windows/surface-state.cjs` 和 `tests/windows/lifecycle.test.cjs`。主进程用 `stateRevision` 防止读回的旧状态替换当前状态，窗口用 `snapshotId` 区分同一状态产生的多次交付。只有同一条回答连续追加正文才能沿用上一份完整快照。加入新的进度或设置变更时，使用不带回答参数的 `scheduleEmit()`。历史加载、混合事件和读取失败由 `tests/core/history.test.cjs` 覆盖，丢帧、补图、重试及跨会话隔离由 `tests/renderer/state-receiver.test.cjs` 覆盖。
 
 `npm run test:markdown` 用正式渲染器、隔离 IPC 和离屏窗口检查标题、列表、表格、代码、整段围栏降级、中文标点紧邻强调结束符（如 `**小标题：**正文`）及追问消息不显示文字标签，并核对危险 HTML、远程资源与链接不进入回答。
 
@@ -96,7 +102,9 @@ npm run check:native-edges -- --output-dir output/verification/native-current
 
 ## 截图启动耗时与连续截图
 
-`node scripts/check-capture-latency.cjs --electron --cycles=3 --assert-fast --report=output/verification/capture-hidden.json` 使用真实隐藏 Electron 界面和预制像素，明确禁用原生截图助手，仅验证编码、定向传输、解码及复用，不代表真实取图延迟。
+修改截图校验或存储时，运行 `node --test tests/core/provider.test.cjs tests/core/store.test.cjs tests/core/history.test.cjs`。模型消息用 `checkPng` 检查完整的 Base64 编码和 PNG 头部。需要原始字节的路径用 `png` 解码完整图片。磁盘读取用 `pngBytes` 检查已有字节。会话更新即使指定 `returnImage: false`，也要在写入前后各读取并校验一次截图。测试覆盖非规范填充、发送前改图、读回损坏，以及改名和保存草稿后的原图传递。
+
+`node scripts/check-capture-latency.cjs --electron --cycles=3 --assert-fast --report=output/verification/capture-hidden.json` 使用真实隐藏 Electron 界面和预制像素，明确禁用原生截图助手。每次框选只编码和投送一次完整预览，连续截图复用窗口。无关的划词变化不向框选窗口发送状态，目标语言变化应更新下拉框且不重建图片节点。这项检查不代表真实取图延迟。
 
 可交互的单屏 Windows 桌面另运行：
 
@@ -157,7 +165,7 @@ npm run check:merge -- --base origin/main --output-dir output/verification/合�
 
 | 改动范围 | 自动执行 |
 | --- | --- |
-| 界面、桌面模块或检查基础设施 | 唯一点击夹具、300×483 服务界面、正式桌面模块隐藏检查 |
+| 界面、桌面模块或检查基础设施 | 唯一点击夹具、300×483 服务界面、流式回答交互、正式桌面模块隐藏检查 |
 | 设置、自动保存、外观、快捷键或相关共享依赖 | 正式临时存储保存读回及失败草稿／恢复、失败后的返回和关闭阻断、设置恢复、窄窗视觉、隐藏滑块；交互入口另执行获焦滑块 |
 | 历史、存储或共享界面 | 历史与设置专项，包括筛选／分页隐藏项保护、批量部分失败及重试 |
 | 截图翻译、OCR、采集或相关共享依赖 | 使用固定识别材料的普通 UI 合同，包括目标语言保存失败后的草稿与恢复；`--ocr` 另执行本机识别及覆盖像素专项 |
@@ -170,6 +178,8 @@ npm run check:merge -- --base origin/main --output-dir output/verification/合�
 获焦专项显式使用 `windowsHide: false` 启动 GUI，避免 Windows 的隐藏子进程选项把测试窗口隐藏。输入前必须同时取得原生可见／焦点状态和页面焦点，输入事件另核对 `isTrusted` 及发生时的页面焦点，并验证鼠标输入值实际保存；页面 `document.hasFocus()` 单独为真不能计为通过。其他步骤仍保持执行器默认的隐藏控制台行为。设置恢复夹具对“保存期间回声”使用正式状态订阅的确认后再返回保存响应，确保节点保留断言确实覆盖这段顺序；该场景不能证明保存响应之后的迟到广播也保留节点。
 
 设置专项分别固定正常动效和减少动态效果条件，避免 CI 系统偏好改变测试场景。阅读位置检查先等待原生及渲染器布局均提交，并断言已经滚动到指定的“阅读段落 4”，随后保持同段落和 3 像素偏差阈值；失败记录往返锚点及状态／滚动／尺寸事件。减少动态效果的宿主通知仅在进入该状态时触发，重复状态回声不能在尺寸提交前清除阅读锚点；组件回归和 `--reduced-motion --anchor-only` 专项共同覆盖。
+
+另用 `--normal-motion --late-client --anchor-only` 暂停内容淡入，在原生提交之后才把客户区从 546 像素扩到宽窗。确认滚动容器在淡入结束前完成交接，往返仍按相同段落和 3 像素偏差验收。该专项控制事件顺序，不能用于评价动画速度。
 
 窄窗导航几何检查等待字体和有限动画就绪，并保存就绪前后几何。图标按按钮内容区中心核对，计入上下不对称内边距；继续保留小于 1 像素的居中精度及文字右侧不溢出断言。旧检查将内容区中心与外框中心混用，静止时恰差 1 像素，未完成的缩放动画反而会误通过。`check-settings-visual-repair.cjs --inject-misaligned-nav` 在隔离夹具中将图标下移 3 像素，必须失败，不修改产品样式。
 
