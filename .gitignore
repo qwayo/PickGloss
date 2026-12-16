@@ -34,9 +34,14 @@ temp/
 /docs/research/
 /docs/specs/
 
+# .agents 下仅保留 PickGloss 项目验证技能
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/verify-pickgloss/
+
 # 本地工具、调试缓存与系统生成文件
 /.codex/
-/.agents/
 /.local/
 /.cache/
 /coverage/
