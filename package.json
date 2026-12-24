@@ -30,7 +30,7 @@
     "check:portable": "node scripts/check-portable-suite.cjs"
   },
   "dependencies": {
-    "markdown-it": "15.0.3",
+    "markdown-it": "15.1.1",
     "selection-hook": "2.1.2"
   },
   "devDependencies": {
